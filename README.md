@@ -309,6 +309,8 @@ wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backu
 | --- | --- |
 | ポータルに LAN から繋がらない | `.\scripts\devhub-network.ps1 -Check` でモードと到達性を確認。mirrored なら Hyper-V ファイアウォール規則、nat なら portproxy と WSL IP を確認 |
 | 数分ごとにポータルごと止まる | WSL が idle で VM を終了させています（`wsl --list --verbose` が Stopped）。`.\scripts\install-keepalive-task.ps1` を登録するか、`.\scripts\keepalive.ps1` を手動で常駐させてください |
+| プレビュー URL（30000 以降）が LAN 端末から開けない | `DevHub Workspaces` 規則が無いと Windows ファイアウォールが通信を落とします。管理者 PowerShell で `.\scripts\devhub-network.ps1`（`-PortalOnly` を付けない）を実行し、別端末から `curl.exe http://<host>:30020/` が 200 を返すことを確認してください |
+| `Pairing link expired or already used` | ペアリングリンクは1回限り・5分有効。ダッシュボードで「起動」（または「再起動」）を押して新しいリンクを取得してください |
 | 起動が `error` になる | `docker logs devhub-ws-<user>`、ポート衝突、イメージの有無を確認 |
 | 「これ以上起動できません」 | 同時起動上限に到達。管理画面のユーザー一覧の「起動中 N / 上限」を確認し、不要なワークスペースを停止するか上限を上げる |
 | ペアリングリンクが作れない | コンテナ内で `opencode serve` が起動しているか、`OPENCODE_PASSWORD` が一致しているか確認 |
