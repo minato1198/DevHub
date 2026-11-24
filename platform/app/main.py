@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
+import re
 import secrets
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +22,12 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import auth, db
 from .config import settings as cfg
-from .docker_manager import DockerManager, WorkspaceError
+from .docker_manager import (
+    SESSION_COOKIE_MAX_AGE,
+    WORKSPACE_DIR,
+    DockerManager,
+    WorkspaceError,
+)
 from .templates_repo import host_ports, load_templates
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -102,12 +110,43 @@ def render(request: Request, name: str, **context):
     return templates.TemplateResponse(request, name, context)
 
 
-def public_host(request: Request, settings: dict | None = None) -> str:
+# A public host must be a bare hostname or IP literal: it is embedded in workspace
+# URLs, pairing links and cookie names.
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
+
+
+def public_host_info(request: Request, settings: dict | None = None) -> tuple[str, bool]:
+    """Return (host used for workspace URLs, whether the operator declared it)."""
     settings = settings or db.get_settings()
-    value = (settings.get("public_host") or "").strip()
-    if value:
-        return value
-    return request.url.hostname or "localhost"
+    configured = (settings.get("public_host") or "").strip()
+    if HOST_RE.match(configured):
+        return configured, True
+    derived = (request.url.hostname or "localhost").strip().lower()
+    if not HOST_RE.match(derived):
+        log.warning("rejected unusable Host header: %r", derived[:120])
+        return "localhost", False
+    return derived, False
+
+
+def public_host(request: Request, settings: dict | None = None) -> str:
+    return public_host_info(request, settings)[0]
+
+
+def server_side_pairing_allowed(host: str, declared: bool) -> bool:
+    """Whether the portal may apply a pairing link for `host` itself.
+
+    Applying a pairing link makes the workspace container fetch `http://host:<port>/`,
+    so a host taken from the Host header would leak the one-time token to whatever the
+    header points at. Only an operator-declared host or a private address is trusted.
+    """
+    if declared:
+        return True
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return False
 
 
 def workspace_context(request: Request, user, workspace):
@@ -171,6 +210,33 @@ def capacity_block(request: Request, workspace, settings: dict) -> str | None:
 
 # ------------------------------------------------------------------------- auth
 
+# scrypt makes each attempt expensive, so a fixed window per username + client is
+# enough to keep a LAN client from grinding through passwords.
+LOGIN_WINDOW_SECONDS = 60.0
+LOGIN_MAX_ATTEMPTS = 10
+_login_attempts: dict[str, list[float]] = {}
+
+
+def _login_key(request: Request, username: str) -> str:
+    client = request.client.host if request.client else "unknown"
+    return f"{username}|{client}"
+
+
+def _login_blocked(key: str) -> bool:
+    now = time.monotonic()
+    attempts = [t for t in _login_attempts.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+    if attempts:
+        _login_attempts[key] = attempts
+    else:
+        _login_attempts.pop(key, None)
+    if len(_login_attempts) > 4096:
+        _login_attempts.clear()
+    return len(attempts) >= LOGIN_MAX_ATTEMPTS
+
+
+def _login_failed(key: str) -> None:
+    _login_attempts.setdefault(key, []).append(time.monotonic())
+
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
@@ -180,11 +246,19 @@ def login_page(request: Request):
 
 
 @app.post("/login", response_class=HTMLResponse)
-def login(request: Request, username: str = Form(""), password: str = Form("")):
-    user = db.get_user_by_name(username.strip().lower())
+def login(request: Request, username: str = Form(""), password: str = Form(""), csrf: str = Form("")):
+    check_csrf(request, csrf)
+    username = username.strip().lower()
+    key = _login_key(request, username)
+    if _login_blocked(key):
+        db.audit("anonymous", "login_throttled", username)
+        return render(request, "login.html", error="ログイン試行が多すぎます。1分待ってから再試行してください。")
+    user = db.get_user_by_name(username)
     if not user or not auth.verify_password(password, user["password_hash"]):
-        db.audit("anonymous", "login_failed", username.strip().lower())
+        _login_failed(key)
+        db.audit("anonymous", "login_failed", username)
         return render(request, "login.html", error="ユーザー名またはパスワードが違います。")
+    _login_attempts.pop(key, None)
     request.session.clear()
     request.session["uid"] = user["id"]
     request.session["csrf"] = secrets.token_urlsafe(24)
@@ -332,8 +406,44 @@ def workspace_pair(request: Request):
         return RedirectResponse("/workspace/starting", status_code=303)
     if not manager(request).wait_ready(workspace, timeout=15):
         return RedirectResponse("/workspace/starting", status_code=303)
+    host, declared = public_host_info(request)
+    session_url = ""
     try:
-        link = manager(request).pairing_link(workspace, public_host(request))
+        session_url = manager(request).session_link(
+            workspace, host, manager(request).open_session(workspace)
+        )
+    except WorkspaceError as exc:
+        log.warning("workspace session link failed for %s: %s", user["username"], exc)
+
+    cookie: tuple[str, str] | None = None
+    if session_url and server_side_pairing_allowed(host, declared):
+        # Mint the OpenCode session cookie here and hand it to the browser, so the
+        # browser never loads an OpenCode page while still unauthenticated: those
+        # requests answer 401 + WWW-Authenticate: Basic and the browser pops a
+        # sign-in dialog for a moment.
+        try:
+            cookie = manager(request).pair_cookie(workspace, host)
+        except WorkspaceError as exc:
+            log.warning("workspace session cookie failed for %s: %s", user["username"], exc)
+
+    db.touch_workspace(user["id"])
+    db.audit(user["username"], "workspace_pair")
+
+    if cookie:
+        name, value = cookie
+        response = RedirectResponse(session_url, status_code=303)
+        response.set_cookie(
+            name,
+            value,
+            max_age=SESSION_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    try:
+        link = manager(request).pairing_link(workspace, host)
     except WorkspaceError as exc:
         return render(
             request,
@@ -342,9 +452,16 @@ def workspace_pair(request: Request):
             detail=str(exc),
             back="/",
         )
-    db.touch_workspace(user["id"])
-    db.audit(user["username"], "workspace_pair")
-    return RedirectResponse(link, status_code=303)
+    if not session_url:
+        return RedirectResponse(link, status_code=303)
+    return render(
+        request,
+        "open_session.html",
+        title="OpenCode を開いています · DevHub",
+        pair_link=link,
+        session_url=session_url,
+        workspace_dir=WORKSPACE_DIR,
+    )
 
 
 # ------------------------------------------------------------------------ admin
@@ -533,6 +650,15 @@ def admin_save_settings(
 ):
     check_csrf(request, csrf)
     admin = require_admin(request)
+    public_host_value = public_host.strip()
+    if public_host_value and not HOST_RE.match(public_host_value):
+        return render(
+            request,
+            "error.html",
+            title="公開ホストを設定できませんでした",
+            detail="ホスト名またはIPアドレスのみ入力してください（http:// 、ポート、パスは不要）。",
+            back="/admin/settings",
+        )
     try:
         idle = max(0, int(idle_minutes))
     except ValueError:
@@ -542,7 +668,7 @@ def admin_save_settings(
     except ValueError:
         max_running = cfg.MAX_RUNNING_WORKSPACES
     values = {
-        "public_host": public_host.strip(),
+        "public_host": public_host_value,
         "idle_minutes": str(idle),
         "max_running_workspaces": str(max_running),
         "llm_base_url": llm_base_url.strip(),

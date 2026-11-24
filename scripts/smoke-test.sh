@@ -25,9 +25,17 @@ echo
 
 say "login as ${ADMIN_USER}"
 curl -fsS -c "$TMP/admin.jar" "$BASE/login" -o "$TMP/login.html"
+grep -q 'name="csrf"' "$TMP/login.html" || { echo "login form has no CSRF token" >&2; exit 1; }
 curl -fsS -c "$TMP/admin.jar" -b "$TMP/admin.jar" \
+  -d "csrf=$(csrf "$TMP/login.html")" \
   -d "username=${ADMIN_USER}" -d "password=${ADMIN_PASSWORD}" \
   "$BASE/login" -o /dev/null -w 'login status %{http_code}\n'
+
+say "reject a login without the CSRF token"
+code="$(curl -sS -o /dev/null -w '%{http_code}' -b "$TMP/admin.jar" \
+  -d "csrf=wrong" -d "username=${ADMIN_USER}" -d "password=${ADMIN_PASSWORD}" "$BASE/login")"
+[ "$code" = 400 ] || { echo "expected 400 for a bad CSRF token, got $code" >&2; exit 1; }
+echo "CSRF enforced on login"
 
 say "dashboard"
 curl -fsS -c "$TMP/admin.jar" -b "$TMP/admin.jar" "$BASE/" -o "$TMP/dash.html"
@@ -47,8 +55,9 @@ grep -q "${TEST_USER}" "$TMP/users2.html"
 echo "user listed"
 
 say "login as ${TEST_USER}"
-curl -fsS -c "$TMP/user.jar" "$BASE/login" -o /dev/null
+curl -fsS -c "$TMP/user.jar" "$BASE/login" -o "$TMP/user-login.html"
 curl -fsS -c "$TMP/user.jar" -b "$TMP/user.jar" \
+  -d "csrf=$(csrf "$TMP/user-login.html")" \
   -d "username=${TEST_USER}" -d "password=${TEST_PASSWORD}" \
   "$BASE/login" -o /dev/null -w 'login status %{http_code}\n'
 curl -fsS -c "$TMP/user.jar" -b "$TMP/user.jar" "$BASE/" -o "$TMP/user-dash.html"
@@ -70,11 +79,29 @@ for _ in $(seq 1 60); do
 done
 [ "$ready" = 1 ] || { echo "workspace did not become ready" >&2; exit 1; }
 
-say "pairing"
-location="$(curl -sS -b "$TMP/user.jar" -o /dev/null -w '%{redirect_url}' "$BASE/workspace/pair")"
-echo "pair redirect: ${location%%/auth/*}/auth/connect/***"
-curl -sS -L -H 'Accept: text/html' -A 'Mozilla/5.0' \
-  -c "$TMP/oc.jar" -b "$TMP/oc.jar" "$location" \
-  -o "$TMP/oc.html" -w 'opencode status %{http_code}\n'
+say "open workspace session"
+curl -sS -b "$TMP/user.jar" "$BASE/workspace/pair" -o "$TMP/pair.out" -D "$TMP/pair.headers" \
+  -w 'pair status %{http_code}\n'
+SESSION_URL="$(grep -i '^location:' "$TMP/pair.headers" | tail -1 | sed -E 's/^[Ll]ocation: *//' | tr -d '\r')"
+OC_COOKIE="$(grep -i '^set-cookie:' "$TMP/pair.headers" | tail -1 | sed -E 's/^[Ss]et-cookie: *([^;]+).*/\1/' | tr -d '\r')"
+[ -n "$SESSION_URL" ] || { echo "pair did not redirect to a session URL" >&2; exit 1; }
+[ -n "$OC_COOKIE" ] || { echo "pair did not set an OpenCode session cookie" >&2; exit 1; }
+echo "session: ${SESSION_URL##*/}  cookie: ${OC_COOKIE%%=*}"
+# WSL cannot hairpin the LAN address, so reach the same published port on loopback.
+LOOPBACK_URL="$(sed -E 's#^https?://[^/:]+(:[0-9]+)#http://127.0.0.1\1#' <<<"$SESSION_URL")"
+curl -sS -m 20 -H 'Accept: text/html' -A 'Mozilla/5.0' -b "$OC_COOKIE" \
+  "$LOOPBACK_URL" -o "$TMP/oc.html" -w 'opencode status %{http_code}\n'
 grep -qi 'opencode' "$TMP/oc.html"
-echo "OpenCode web OK"
+docker exec -u dev "devhub-ws-${TEST_USER}" opencode api GET "/api/session/${SESSION_URL##*/}" \
+  | grep -q '/home/dev/workspace' \
+  || { echo "the session is not rooted at /home/dev/workspace" >&2; exit 1; }
+echo "workspace session OK"
+
+say "spoofed Host header cannot redirect pairing"
+curl -sS -b "$TMP/user.jar" -H 'Host: spoofed.example.com' "$BASE/workspace/pair" \
+  -o "$TMP/spoof.html" -D "$TMP/spoof.h" -w 'spoofed host status %{http_code}\n'
+if grep -qi 'spoofed\.example\.com' "$TMP/spoof.h" "$TMP/spoof.html"; then
+  echo "the spoofed Host header reached the pairing target" >&2
+  exit 1
+fi
+echo "pairing target stayed on the declared host"

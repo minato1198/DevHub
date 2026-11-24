@@ -27,7 +27,8 @@ Windows Server
 | 認証 | ポータル独自アカウント（scrypt + セッションCookie）。社内LANのみ |
 | モデル | `local/qwen3.8-flash-next-iq3_xxs`（Qwen3.8 Flash Next, 131072 ctx / 32000 out, 推論・画像入力対応） |
 | OpenCode | 各コンテナで `opencode serve --hostname 0.0.0.0 --port 4096 --service` |
-| 自動ログイン | ポータルが `opencode pair --url http://<host>:<port>` を実行し、ワンタイムリンクへリダイレクト |
+| 自動ログイン | ポータルがワークスペース内で `opencode pair --url http://<host>:<port>` を適用し、発行されたセッション Cookie(`opencode_session_<port>`, 30日)をブラウザに渡して `/home/dev/workspace` のセッションへ直接リダイレクト |
+| セッション | 未使用のワークスペースセッションがあれば再利用、無ければ `DevHub` タイトルで新規作成。直接URLは `/server/<base64url(origin)>/session/<id>` |
 | ポート | 1ユーザー10個。`30000 + (slot-1)*10` から。offset 0 が OpenCode |
 | 永続化 | `devhub-home-<user>` を `/home/dev` にマウント。プロジェクトは `/home/dev/workspace` |
 | 制限 | 2.5GB RAM / 1.5 CPU / pids 1024（`.env` で変更可） |
@@ -113,7 +114,7 @@ mirrored では、WSL 宛の受信は Hyper-V ファイアウォールで制御�
 ### 動作確認（スモークテスト）
 
 ポータル起動後、WSL 内で E2E テストを実行できます。管理ログイン → ユーザー作成 →
-ワークスペース起動 → OpenCode の自動ログインまでを確認します。
+ワークスペース起動 → OpenCode の自動ログイン → ワークスペースのセッション引き継ぎまでを確認します。
 
 ```powershell
 wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && bash scripts/smoke-test.sh"
@@ -129,14 +130,18 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
 ## 使い方
 
 1. ユーザーはポータルにログインする。
-2. 「起動して開く」を押す。コンテナ作成 → OpenCode 起動待ち → ワンタイムリンクで自動ログイン。
+2. 「起動して開く」を押す。コンテナ作成 → OpenCode 起動待ち → 自動ログイン後、
+   `/home/dev/workspace` の新しいセッションがそのまま開く。
 3. OpenCode のチャットからコード編集・ターミナル実行・テスト実行を依頼する。
 4. `make api` / `make web` / `npm run dev` などで開発サーバーを起動し、
    ポータルに表示されるプレビュー URL を開く。
 5. 作業内容は `/home/dev` の volume に残る。コンテナを停止・再作成しても保持される。
 
-ペアリングリンクは1回限り・5分有効です。再ログインが必要な場合はポータルの
-「OpenCode を開く」を押し直してください（OpenCode のセッション自体は30日保持）。
+ペアリングはブラウザ側では完結しません。ポータルがワークスペース内でワンタイムリンクを適用し、
+発行された `opencode_session_<port>` Cookie(30日)をレスポンスに載せてセッションURLへ
+リダイレクトするため、手動でペアリング画面を出す必要はありません。リダイレクトが失敗した場合は
+引き継ぎページの「セッションを開く」→ だめなら「ペアリングリンクを開く」の順で再試行してください
+（OpenCode のセッション自体は30日保持）。
 
 ## テンプレート
 
@@ -292,6 +297,15 @@ wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backu
   社内LAN限定で運用し、必要になったら Caddy 等で TLS を終端してください。
 - ポータルは Docker socket を持つため、ポータルの侵害はホスト全体の侵害に相当します。
   管理者アカウントのパスワードと `.env` の管理に注意してください。
+- ペアリングのサーバー側適用（ワークスペース内にワンタイムリンクを適用してセッション
+  Cookie を受け取る処理）は、管理画面で宣言した公開ホスト、またはプライベートアドレス
+  リテラル/`localhost` に対してだけ行います。Host ヘッダーから導いたホストには Cookie を
+  発行せず、ブラウザ側の手動引き継ぎページにフォールバックします（Host ヘッダー偽装で
+  ワンタイムトークンを外部へ流出させないため）。
+- 引き継ぎでブラウザに渡す Cookie は `opencode_session_<公開ポート>` と確認した値だけです。
+  ワークスペースが別の Cookie 名（例: ポータル自身の `session`）を返しても拒否します。
+- ログインは CSRF トークン必須、さらにユーザー名 + クライアントIPごとに 60秒中10回まで
+  （超過時は 1分待ってから再試行）。失敗は `audit` に残ります。
 - 同時起動は `MAX_RUNNING_WORKSPACES`（既定8、0で無制限。管理画面の「同時起動の上限」でも変更可）で
   強制します。上限に達すると起動だけ拒否され、起動中の一覧と経過分を画面に表示します。
   ユーザー作成・停止・削除はそのまま可能です。サイドカーはワークスペース1個として数えます。
@@ -300,6 +314,11 @@ wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backu
 - mirrored モード + `firewall=false` の間は、WSL 内で公開しているポートが Windows
   ファイアウォールの対象外になります。公開範囲は LAN 内に限定し、本番では
   Hyper-V ファイアウォール規則に切り替えてください。
+- `scripts/devhub-network.ps1` が作る規則は `-Profile Any`（Domain/Private/Public すべて）です。
+  接続中のネットワーク分類が `Public` だと（`Get-NetConnectionProfile` で確認）、その LAN 上の
+  誰でもプレビューポート（30000 以降）に到達できます。対策は接続先を `Private` に分類し直すこと
+  （設定 → ネットワーク → このネットワーク → プライベート）。Hyper-V 規則には `RemoteAddress`
+  相当の宛先制限が無いので、セグメント制限はルーター側で実施してください。
 - アイドル停止は CPU 2% 未満かつネットワーク増分 4KB 未満が3回連続した場合に判定します。
   長時間のビルドやテスト中は停止しませんが、静かな待機は停止対象になります。
 
@@ -311,6 +330,8 @@ wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backu
 | 数分ごとにポータルごと止まる | WSL が idle で VM を終了させています（`wsl --list --verbose` が Stopped）。`.\scripts\install-keepalive-task.ps1` を登録するか、`.\scripts\keepalive.ps1` を手動で常駐させてください |
 | プレビュー URL（30000 以降）が LAN 端末から開けない | `DevHub Workspaces` 規則が無いと Windows ファイアウォールが通信を落とします。管理者 PowerShell で `.\scripts\devhub-network.ps1`（`-PortalOnly` を付けない）を実行し、別端末から `curl.exe http://<host>:30020/` が 200 を返すことを確認してください |
 | `Pairing link expired or already used` | ペアリングリンクは1回限り・5分有効。ダッシュボードで「起動」（または「再起動」）を押して新しいリンクを取得してください |
+| OpenCode は開くがセッションが動かない | 引き継ぎページの「セッションを開く」URLが `/server/<base64url(origin)>/session/<id>` になっているか確認。`docker exec -u dev devhub-ws-<user> opencode api GET /api/session` で `/home/dev/workspace` のセッション一覧が見えるか |
+| OpenCode を開くとブラウザのログインダイアログが一瞬出て消える | OpenCode の API は Basic 認証(`401` + `WWW-Authenticate: Basic realm="Secure Area"`)。セッション Cookie が無い状態で OpenCode のページが起動するとブラウザが認証ボックスを出し、アプリの再試行で閉じます。ポータルは Cookie を先に渡すため、出る場合は Cookie が破棄された直後(コンテナ再作成後や別ブラウザ)です。「OpenCode を開く」を押し直してください |
 | 起動が `error` になる | `docker logs devhub-ws-<user>`、ポート衝突、イメージの有無を確認 |
 | 「これ以上起動できません」 | 同時起動上限に到達。管理画面のユーザー一覧の「起動中 N / 上限」を確認し、不要なワークスペースを停止するか上限を上げる |
 | ペアリングリンクが作れない | コンテナ内で `opencode serve` が起動しているか、`OPENCODE_PASSWORD` が一致しているか確認 |
@@ -326,7 +347,8 @@ PoC の既定値のままでは運用しないでください。
       `docker compose -f compose.platform.yaml up -d` で再起動
 - [ ] 管理画面（または `.env` の初期値）で `admin` のパスワードを変更
 - [ ] `.env` の `DEVHUB_PUBLIC_HOST` に Windows ホストの IP / ホスト名を設定
-      （空の場合はアクセス時の Host ヘッダを使います）
+      （空の場合はアクセス時の Host ヘッダを使いますが、その状態での自動ペアリングは
+      プライベートIP/`localhost` 限定。ホスト名で運用するなら必ず設定してください）
 - [ ] 管理者 PowerShell で `scripts/devhub-network.ps1` を実行し、LAN 端末から
       ポータルと `30000-30149` に到達できることを確認
 - [ ] `.wslconfig` の `firewall=false` を外し、Hyper-V ファイアウォール規則で公開範囲を絞る

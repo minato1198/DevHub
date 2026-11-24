@@ -24,7 +24,7 @@
         <input type="number" name="max_running_workspaces" min="0" max="64" value="{{ settings.max_running_workspaces }}">
       </label>
     </div>
-    <p class="hint">OpenCode とプレビューの URL に使うホストです。空の場合はポータルへのアクセスホストを使います。WSL が mirrored モードなら portproxy は不要です（<code>scripts/devhub-network.ps1</code>）。同時起動の上限を超えたワークスペースの起動は拒否されます（停止中の分は含みません）。</p>
+    <p class="hint">OpenCode とプレビューの URL に使うホストです。空の場合はポータルへのアクセスホストを使います（空のときに自動でセッション Cookie を発行するのはプライベートIPか <code>localhost</code> だけ。Host ヘッダ偽装でワンタイムトークンを外部へ流さないためです）。WSL が mirrored モードなら portproxy は不要です（<code>scripts/devhub-network.ps1</code>）。同時起動の上限を超えたワークスペースの起動は拒否されます（停止中の分は含みません）。</p>
   </section>
 
   <section class="card">

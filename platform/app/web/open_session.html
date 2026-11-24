@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>OpenCode を開いています</h1>
+  <p class="muted">
+    ワークスペース(<code>{{ workspace_dir }}</code>)の新しいセッションへ自動的に移動します。
+    表示されない場合は下のリンクを押してください。
+  </p>
+  <iframe id="pair" title="OpenCode ペアリング" src="{{ pair_link }}" referrerpolicy="no-referrer"
+          style="position:absolute;width:1px;height:1px;border:0;opacity:0"></iframe>
+  <p id="status" class="muted">ログイン情報を設定しています…</p>
+  <div class="actions">
+    <a class="button primary" href="{{ session_url }}">セッションを開く</a>
+    <a class="button ghost" href="{{ pair_link }}">ペアリングリンクを開く</a>
+  </div>
+</section>
+<script>
+  const target = {{ session_url | tojson }};
+  const frame = document.getElementById('pair');
+  const statusEl = document.getElementById('status');
+  let moved = false;
+  function open() {
+    if (moved) return;
+    moved = true;
+    statusEl.textContent = 'OpenCode を開いています…';
+    window.location.replace(target);
+  }
+  frame.addEventListener('load', () => setTimeout(open, 400));
+  // ペアリンクの適用(302 とセッション Cookie)を待ってから移動する。
+  // 先に移動すると OpenCode の API が 401 (WWW-Authenticate: Basic) を返し、
+  // ブラウザのログインダイアログが一瞬出て消える。
+  setTimeout(() => {
+    if (moved) return;
+    statusEl.textContent = 'ペアリングの適用に時間がかかっています。下の「セッションを開く」を押してください。';
+  }, 8000);
+</script>
+{% endblock %}

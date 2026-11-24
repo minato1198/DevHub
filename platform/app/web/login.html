@@ -7,6 +7,7 @@
     <p class="muted">開発ワークスペースにログインします。</p>
     {% if error %}<div class="alert">{{ error }}</div>{% endif %}
     <form method="post" action="/login" class="stack">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
       <label>ユーザー名
         <input type="text" name="username" autocomplete="username" autofocus required>
       </label>

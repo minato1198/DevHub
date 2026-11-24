@@ -6,6 +6,7 @@ containers never receive the socket.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -21,7 +22,13 @@ from docker.errors import APIError, DockerException, NotFound
 log = logging.getLogger("devhub.docker")
 
 PAIR_RE = re.compile(r"https?://\S+/auth/connect/\S+")
+COOKIE_VALUE_RE = re.compile(r"[A-Za-z0-9._-]{1,512}")
 MANAGED_LABEL = "devhub.managed"
+# OpenCode deep links are /server/<base64url(origin)>/session/<session id>.
+WORKSPACE_DIR = "/home/dev/workspace"
+# OpenCode mints its session cookie with a 30 day lifetime.
+SESSION_COOKIE_MAX_AGE = 30 * 24 * 3600
+SESSION_TITLE = "DevHub"
 # Fingerprint of the container spec the portal would create today. A container
 # carrying a different (or missing) value is stale: it was built from an older
 # template image or older LLM settings, so it is recreated on the next start.
@@ -387,6 +394,106 @@ class DockerManager:
                 last_error = str(exc)
             time.sleep(2)
         raise WorkspaceError(f"could not create pairing link: {last_error[:400]}")
+
+    def pair_cookie(self, ws, public_host: str) -> tuple[str, str]:
+        """Apply a pairing link from inside the container and return the session cookie it mints.
+
+        The portal hands that cookie to the browser directly, so the browser never
+        loads an OpenCode page before it is authenticated. OpenCode answers such a
+        request set with 401 + WWW-Authenticate: Basic, which makes the browser show
+        a sign-in dialog until the app retries.
+        """
+        link = self.pairing_link(ws, public_host)
+        template = self.template(ws["template_id"])
+        opencode = next((p for p in template["ports"] if p["offset"] == 0), None)
+        if opencode is None:
+            raise WorkspaceError("template has no OpenCode port")
+        # OpenCode names the cookie after the published port. Only that cookie may be
+        # forwarded: a container answering with `session=...` would otherwise overwrite
+        # the portal's own session cookie in the user's browser.
+        expected_name = f"opencode_session_{ws['base_port'] + opencode['offset']}"
+        container = self.client.containers.get(ws["container_name"])
+        result = container.exec_run(
+            [
+                "curl", "-s", "-o", "/dev/null", "-D", "-", "-m", "10",
+                "-H", "Accept: text/html", "-A", "Mozilla/5.0", link,
+            ],
+            user="dev",
+            demux=False,
+        )
+        output = (result.output or b"").decode("utf-8", "replace")
+        if result.exit_code != 0:
+            raise WorkspaceError(
+                f"could not apply pairing link: exit {result.exit_code} {output.strip()[:200]}"
+            )
+        for line in output.splitlines():
+            if not line.lower().startswith("set-cookie:"):
+                continue
+            name, _, value = line.split(":", 1)[1].strip().partition("=")
+            value = value.split(";")[0].strip()
+            if name != expected_name:
+                raise WorkspaceError(f"unexpected session cookie name: {name[:64]}")
+            if not value or not COOKIE_VALUE_RE.fullmatch(value):
+                raise WorkspaceError("session cookie value was not usable")
+            return name, value
+        raise WorkspaceError("pairing link did not mint a session cookie")
+
+    def _opencode_api(self, ws, method: str, path: str, payload: dict | None = None):
+        container = self.client.containers.get(ws["container_name"])
+        command = ["opencode", "api", method, path]
+        if payload is not None:
+            command += ["-d", json.dumps(payload)]
+        result = container.exec_run(
+            command,
+            user="dev",
+            environment={
+                "HOME": "/home/dev",
+                "OPENCODE_PASSWORD": ws["opencode_password"],
+            },
+            demux=False,
+        )
+        output = (result.output or b"").decode("utf-8", "replace")
+        if result.exit_code != 0:
+            raise WorkspaceError(f"opencode api failed: {output.strip()[:400]}")
+        try:
+            return json.loads(output)
+        except json.JSONDecodeError as exc:
+            raise WorkspaceError(
+                f"opencode api returned unexpected output: {output.strip()[:400]}"
+            ) from exc
+
+    def open_session(self, ws) -> str:
+        """Return a session id rooted at the workspace, reusing an unused one."""
+        listed = self._opencode_api(ws, "GET", "/api/session")
+        for session in listed.get("data", []):
+            location = session.get("location") or {}
+            stamp = session.get("time") or {}
+            created_at = stamp.get("created")
+            if (
+                session.get("id")
+                and location.get("directory") == WORKSPACE_DIR
+                and created_at
+                and created_at == stamp.get("updated")
+            ):
+                return session["id"]
+        response = self._opencode_api(
+            ws,
+            "POST",
+            "/api/session",
+            {"location": {"directory": WORKSPACE_DIR}, "title": SESSION_TITLE},
+        )
+        session_id = (response.get("data") or {}).get("id")
+        if not session_id:
+            raise WorkspaceError("opencode did not return a session id")
+        return session_id
+
+    def session_link(self, ws, public_host: str, session_id: str) -> str:
+        target = self.opencode_port(ws)
+        if target is None:
+            raise WorkspaceError("template has no OpenCode port")
+        origin = f"http://{public_host}:{target[1]}"
+        key = base64.urlsafe_b64encode(origin.encode("utf-8")).decode("ascii").rstrip("=")
+        return f"{origin}/server/{key}/session/{session_id}"
 
     # --------------------------------------------------------------------- idle
 
