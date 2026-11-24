@@ -61,6 +61,10 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
 
 # 4. LAN 公開（管理者 PowerShell）
 .\scripts\devhub-network.ps1
+
+# 5. WSL 常駐（ログオン時に自動起動。未登録だと WSL が idle で終了し、
+#    ポータルと全ワークスペースが止まります）
+.\scripts\install-keepalive-task.ps1
 ```
 
 ブラウザで `http://<Windowsホスト>:8080` を開き、`.env` の管理者アカウントでログインします。
