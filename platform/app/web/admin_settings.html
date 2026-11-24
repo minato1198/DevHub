@@ -15,7 +15,7 @@
     <h2>ネットワーク</h2>
     <div class="form-grid">
       <label>公開ホスト（LAN IP またはホスト名）
-        <input type="text" name="public_host" value="{{ settings.public_host }}" placeholder="192.168.1.10">
+        <input type="text" name="public_host" value="{{ settings.public_host }}" placeholder="192.0.2.10">
       </label>
       <label>アイドル停止（分・0で無効）
         <input type="number" name="idle_minutes" min="0" max="1440" value="{{ settings.idle_minutes }}">
@@ -31,7 +31,7 @@
     <h2>ローカルLLM（OpenAI互換）</h2>
     <div class="form-grid">
       <label class="span-2">Base URL
-        <input type="text" name="llm_base_url" value="{{ settings.llm_base_url }}" placeholder="http://192.168.1.20:8000/v1">
+        <input type="text" name="llm_base_url" value="{{ settings.llm_base_url }}" placeholder="http://192.0.2.10:8000/v1">
       </label>
       <label>モデルID
         <input type="text" name="llm_model_id" value="{{ settings.llm_model_id }}" placeholder="qwen2.5-coder-32b">

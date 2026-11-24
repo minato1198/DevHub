@@ -200,10 +200,11 @@ volume は保持されます。
 
 ## ローカルLLM
 
-管理者の「設定」画面、または `.env` で設定します。現在の接続先:
+管理者の「設定」画面、または `.env` で設定します。実際のアドレスは `.env` だけに置き、
+リポジトリには文書用の予約アドレス（RFC 5737 の `192.0.2.0/24`）を例として載せます。
 
 ```
-LLM_BASE_URL=http://192.0.2.10:8080/v1   # OpenAI 互換（auth なし）
+LLM_BASE_URL=http://192.0.2.10:8080/v1      # OpenAI 互換（auth なし）
 LLM_MODEL_ID=qwen3.8-flash-next-iq3_xxs     # 上流に送るモデルID
 LLM_MODEL_NAME=Qwen3.8 Flash Next           # 画面表示名
 LLM_API_KEY=
