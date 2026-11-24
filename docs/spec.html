@@ -1,0 +1,758 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DevHub 仕様書 — コンテナ作成の仕組みとワークスペース内のデータ構造</title>
+<style>
+:root{
+  --paper:#f1f4f7;
+  --paper-2:#fbfcfd;
+  --ink:#131c25;
+  --ink-soft:#41525f;
+  --rule:#c8d2dc;
+  --rule-strong:#8ba0b0;
+  --accent:#0d6b76;
+  --accent-soft:#dcecee;
+  --ochre:#8a6412;
+  --ochre-soft:#f3ead7;
+  --grid:rgba(13,107,118,.10);
+  --mono:"JetBrains Mono",ui-monospace,"Cascadia Mono",Consolas,"Noto Sans Mono",monospace;
+  --sans:"Noto Sans JP","Yu Gothic UI","Hiragino Sans",system-ui,sans-serif;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --paper:#101720;--paper-2:#161f2a;--ink:#e4ecf3;--ink-soft:#9fb0be;
+    --rule:#2b3846;--rule-strong:#5d7183;--accent:#63c8c6;--accent-soft:#12262a;
+    --ochre:#d3a24a;--ochre-soft:#241f14;--grid:rgba(99,200,198,.10);
+  }
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{
+  margin:0;background:var(--paper);color:var(--ink);
+  font-family:var(--sans);font-size:15px;line-height:1.75;
+}
+/* ---- drawing sheet header ---- */
+.sheet{
+  border-bottom:2px solid var(--ink);
+  background:
+    linear-gradient(var(--grid) 1px,transparent 1px) 0 0/100% 24px,
+    linear-gradient(90deg,var(--grid) 1px,transparent 1px) 0 0/24px 100%,
+    var(--paper-2);
+  padding:28px 24px 20px;
+}
+.sheet-inner{max-width:1180px;margin:0 auto}
+.docno{font-family:var(--mono);font-size:12px;letter-spacing:.14em;color:var(--accent)}
+h1{
+  font-size:clamp(24px,3.4vw,34px);line-height:1.3;margin:.35em 0 .2em;
+  font-weight:700;letter-spacing:.01em;
+}
+.lede{max-width:70ch;color:var(--ink-soft);margin:0 0 22px}
+.titleblock{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+  border:1px solid var(--rule-strong);background:var(--paper);
+}
+.titleblock div{padding:9px 12px;border-right:1px solid var(--rule);border-top:1px solid var(--rule)}
+.titleblock div:first-child{border-top:0}
+.titleblock dt{font-family:var(--mono);font-size:11px;letter-spacing:.1em;color:var(--ink-soft);margin:0}
+.titleblock dd{margin:2px 0 0;font-family:var(--mono);font-size:13px}
+/* ---- layout ---- */
+.wrap{max-width:1180px;margin:0 auto;padding:0 24px 72px;display:grid;grid-template-columns:210px minmax(0,1fr);gap:36px}
+@media (max-width:1000px){.wrap{grid-template-columns:minmax(0,1fr)}nav.toc{position:static!important;max-height:none!important}}
+nav.toc{position:sticky;top:18px;align-self:start;font-size:13.5px;max-height:calc(100vh - 36px);overflow:auto}
+nav.toc ol{list-style:none;margin:0;padding:0;border-left:1px solid var(--rule)}
+nav.toc a{display:block;padding:5px 10px;color:var(--ink-soft);text-decoration:none;border-left:2px solid transparent;margin-left:-1px}
+nav.toc a:hover,nav.toc a:focus{color:var(--accent);border-left-color:var(--accent);background:var(--accent-soft)}
+nav.toc .sub a{padding-left:24px;font-size:12.5px}
+main{min-width:0}
+section{margin:0 0 46px}
+h2{
+  font-size:21px;margin:0 0 14px;padding-bottom:8px;border-bottom:1px solid var(--rule-strong);
+  font-weight:700;letter-spacing:.01em;
+}
+h2 .n{font-family:var(--mono);color:var(--accent);margin-right:10px;font-size:16px}
+h3{font-size:16.5px;margin:26px 0 10px;font-weight:700}
+h3 .n{font-family:var(--mono);color:var(--accent);margin-right:8px;font-size:13.5px}
+p{max-width:78ch}
+ul,ol{max-width:78ch;padding-left:1.35em}
+li{margin:.3em 0}
+code,kbd{font-family:var(--mono);font-size:.92em;background:var(--paper-2);border:1px solid var(--rule);padding:.08em .35em;border-radius:2px;overflow-wrap:anywhere}
+pre{
+  font-family:var(--mono);font-size:13px;line-height:1.6;background:var(--paper-2);
+  border:1px solid var(--rule);border-left:3px solid var(--accent);padding:12px 14px;overflow:auto;margin:14px 0;
+}
+pre code{border:0;background:none;padding:0;white-space:pre}
+a{color:var(--accent)}
+strong{font-weight:700}
+/* ---- tables ---- */
+table{border-collapse:collapse;width:100%;margin:14px 0;font-size:14px}
+.tw{overflow-x:auto}
+.tw code{white-space:nowrap;overflow-wrap:normal}
+caption{caption-side:top;text-align:left;font-family:var(--mono);font-size:12px;color:var(--ink-soft);padding-bottom:6px}
+th,td{border-bottom:1px solid var(--rule);padding:7px 10px;text-align:left;vertical-align:top}
+th{border-bottom:1px solid var(--ink);font-weight:700;font-size:13px;background:var(--paper-2)}
+tbody tr:nth-child(even){background:rgba(139,160,176,.07)}
+td code,td .id{font-family:var(--mono);font-size:12.5px}
+td.num{font-family:var(--mono);text-align:right}
+/* ---- callouts ---- */
+.note,.warn{border:1px solid var(--rule);background:var(--paper-2);padding:11px 14px;margin:14px 0;max-width:78ch}
+.note{border-left:3px solid var(--accent)}
+.warn{border-left:3px solid var(--ochre);background:var(--ochre-soft)}
+.note p,.warn p{margin:0}
+.note .k,.warn .k{font-family:var(--mono);font-size:11.5px;letter-spacing:.1em;color:var(--ink-soft);display:block;margin-bottom:3px}
+/* ---- figures ---- */
+figure{margin:22px 0;padding:14px 14px 10px;border:1px solid var(--rule);background:var(--paper-2)}
+figure svg{width:100%;height:auto;display:block}
+figcaption{font-family:var(--mono);font-size:12px;color:var(--ink-soft);margin-top:8px}
+.defs{position:absolute;width:0;height:0;overflow:hidden}
+svg text{font-family:var(--mono);font-size:12px;fill:var(--ink)}
+svg .t{font-weight:700}
+svg .s{font-size:11px;fill:var(--ink-soft)}
+svg .m{font-size:11px;fill:var(--accent)}
+svg .box{fill:var(--paper);stroke:var(--rule-strong);stroke-width:1.25}
+svg .portal{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.4}
+svg .img{stroke-dasharray:6 4}
+svg .grp{fill:none;stroke:var(--rule-strong);stroke-width:1.25;stroke-dasharray:8 5}
+svg .vol{fill:var(--ochre-soft);stroke:var(--ochre);stroke-width:1.4}
+svg .frame{fill:none;stroke:var(--ink);stroke-width:1.4}
+svg .ln{fill:none;stroke:var(--rule-strong);stroke-width:1.25;marker-end:url(#arw)}
+svg .flow{stroke:var(--accent)}
+svg .life{stroke:var(--rule-strong);stroke-dasharray:4 4;stroke-width:1.1}
+svg .cap{fill:var(--rule);stroke:var(--rule-strong);stroke-width:1.2}
+svg .hatch{fill:url(#hatch)}
+footer{border-top:1px solid var(--rule);padding:18px 24px;font-size:13px;color:var(--ink-soft);font-family:var(--mono);overflow-wrap:anywhere}
+footer .wrap{display:block;padding-bottom:0}
+@media (max-width:900px){
+  .tw table{min-width:720px}
+  figure{overflow-x:auto}
+  figure svg{min-width:900px}
+}
+@media print{
+  nav.toc{display:none}.wrap{grid-template-columns:minmax(0,1fr)}figure{break-inside:avoid}
+  .tw{overflow:visible}figure{overflow:visible}figure svg{min-width:0}
+  .sheet{background:var(--paper-2)}
+}
+</style>
+</head>
+<body>
+
+<svg class="defs" aria-hidden="true" focusable="false">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path class="arwhead" d="M0 0 L10 5 L0 10 z" fill="#8ba0b0"/>
+    </marker>
+    <pattern id="hatch" width="7" height="7" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <path d="M0 0 L0 7" stroke="#8ba0b0" stroke-width="1"/>
+    </pattern>
+  </defs>
+</svg>
+
+<header class="sheet">
+  <div class="sheet-inner">
+    <p class="docno">DVH-SPEC-01 / 全体仕様</p>
+    <h1>DevHub ワークスペース プラットフォーム</h1>
+    <p class="lede">LAN 内の複数ユーザーが、ローカル LLM を繋いだ OpenCode で開発できる隔離済みの Docker 環境を、1人1コンテナで使うための仕組み。本書は特に「コンテナがどう作られるか」と「その中のデータ・ディレクトリがどうなっているか」を確定情報として固定する。</p>
+    <dl class="titleblock">
+      <div><dt>対象リポジトリ</dt><dd>minato1198/DevHub</dd></div>
+      <div><dt>版 (commit)</dt><dd>6ead538 のツリー</dd></div>
+      <div><dt>作成日</dt><dd>2026-11-24</dd></div>
+      <div><dt>実測環境</dt><dd>WSL devhub (Ubuntu 24.04.5) / Docker 29.10.0 / WSL2 6.18.58.1</dd></div>
+      <div><dt>描画範囲</dt><dd>portal・workspace・template・データ</dd></div>
+    </dl>
+  </div>
+</header>
+
+<div class="wrap">
+<nav class="toc" aria-label="目次">
+  <ol>
+    <li><a href="#s1">1. 構成と用語</a></li>
+    <li><a href="#s2">2. コンポーネント</a></li>
+    <li><a href="#s3">3. コンテナ作成の仕組み</a></li>
+    <li class="sub"><a href="#s3-1">3.1 名前とIDの割り当て</a></li>
+    <li class="sub"><a href="#s3-2">3.2 作成シーケンス</a></li>
+    <li class="sub"><a href="#s3-3">3.3 設定指紋と再作成</a></li>
+    <li class="sub"><a href="#s3-4">3.4 起動条件と制限</a></li>
+    <li class="sub"><a href="#s3-5">3.5 アイドル停止と破棄</a></li>
+    <li><a href="#s4">4. ネットワークとポート</a></li>
+    <li><a href="#s5">5. データとディレクトリ</a></li>
+    <li class="sub"><a href="#s5-1">5.1 ホスト側の保存場所</a></li>
+    <li class="sub"><a href="#s5-2">5.2 コンテナ内のツリー</a></li>
+    <li class="sub"><a href="#s5-3">5.3 初期化と永続性</a></li>
+    <li><a href="#s6">6. 設定の伝播</a></li>
+    <li><a href="#s7">7. 認証とセッション</a></li>
+    <li><a href="#s8">8. データベース</a></li>
+    <li><a href="#s9">9. テンプレート仕様</a></li>
+    <li><a href="#s10">10. セキュリティ制御</a></li>
+    <li><a href="#s11">11. 運用と検証</a></li>
+    <li><a href="#s12">12. 既知の制約</a></li>
+  </ol>
+</nav>
+
+<main>
+
+<section id="s1">
+  <h2><span class="n">1</span>構成と用語</h2>
+  <p>ポータル (FastAPI) だけが Docker ソケットに触れる。ユーザーのコンテナはソケットを持たず、自分の名前付きボリュームと自分のネットワークしか見られない。ユーザーはブラウザでポータルにログインし、自分のワークスペースを起動して OpenCode を開く。開発サーバーのプレビューはホスト側に公開されたポートで直接開く。</p>
+
+  <figure>
+    <svg viewBox="0 0 960 470" role="img" aria-label="システム全体の構成図">
+      <rect class="frame" x="210" y="26" width="560" height="418"/>
+      <text class="t" x="222" y="44">Windows ホスト</text>
+      <rect class="grp" x="232" y="56" width="518" height="374"/>
+      <text class="s" x="244" y="72">WSL ディストリビューション devhub</text>
+      <rect class="grp" x="248" y="84" width="486" height="332"/>
+      <text class="s" x="260" y="100">Docker daemon (/var/run/docker.sock)</text>
+
+      <rect class="box portal" x="268" y="118" width="196" height="78"/>
+      <text class="t" x="280" y="138">devhub-portal</text>
+      <text class="s" x="280" y="155">devhub/portal:latest</text>
+      <text class="s" x="280" y="171">network_mode: host :8080</text>
+      <text class="s" x="280" y="187">/data /templates /docker.sock</text>
+
+      <rect class="grp" x="486" y="118" width="238" height="284"/>
+      <text class="s" x="498" y="134">ワークスペース スタック (1ユーザー1組)</text>
+
+      <rect class="box" x="500" y="146" width="210" height="92"/>
+      <text class="t" x="512" y="166">devhub-ws-&lt;user&gt;</text>
+      <text class="s" x="512" y="183">devhub/&lt;template&gt;:latest</text>
+      <text class="s" x="512" y="199">4096→30000 5173→30001</text>
+      <text class="s" x="512" y="215">8000→30002  mem 2560m</text>
+      <text class="s" x="512" y="231">cpus 1.5  pids 1024</text>
+
+      <rect class="box img" x="500" y="252" width="210" height="46"/>
+      <text class="t" x="512" y="270">devhub-ws-&lt;user&gt;-&lt;sidecar&gt;</text>
+      <text class="s" x="512" y="287">template.json の sidecars (任意)</text>
+
+      <rect class="vol" x="500" y="312" width="210" height="52"/>
+      <text class="t" x="512" y="332">devhub-home-&lt;user&gt;</text>
+      <text class="s" x="512" y="349">→ /home/dev (永続)</text>
+      <text class="s" x="512" y="364">/var/lib/docker/volumes/…/_data</text>
+
+      <rect class="box" x="800" y="196" width="140" height="76"/>
+      <text class="t" x="812" y="216">ローカル LLM</text>
+      <text class="s" x="812" y="233">OpenAI 互換 /v1</text>
+      <text class="s" x="812" y="249">LAN 上の別マシン</text>
+      <text class="s" x="812" y="265">(llama.cpp 等)</text>
+
+      <rect class="box" x="24" y="188" width="150" height="66"/>
+      <text class="t" x="36" y="208">ブラウザ</text>
+      <text class="s" x="36" y="225">LAN 上の端末</text>
+      <text class="s" x="36" y="241">Windows / 他マシン</text>
+
+      <path class="ln flow" d="M174 210 L268 160"/>
+      <text class="m" x="176" y="176">HTTP :8080</text>
+      <path class="ln" d="M174 236 L500 210"/>
+      <text class="s" x="196" y="262">プレビュー :30000 以降</text>
+      <path class="ln flow" d="M366 196 L366 240 L486 240"/>
+      <text class="m" x="372" y="236">Docker API</text>
+      <path class="ln" d="M710 200 L800 220"/>
+      <text class="s" x="712" y="192">推論要求</text>
+      <path class="ln" d="M605 238 L605 252"/>
+      <path class="ln" d="M605 298 L605 312"/>
+    </svg>
+    <figcaption>図 1 — 全体構成。portal が唯一 Docker ソケットを持ち、ワークスペースはユーザーごとに network・volume・ポート帯を分離して起動する。</figcaption>
+  </figure>
+
+  <div class="tw">
+
+    <table>
+    <caption>用語</caption>
+    <thead><tr><th>語</th><th>意味</th></tr></thead>
+    <tbody>
+      <tr><td><span class="id">slot</span></td><td>ユーザーに1回だけ割り当てられる連番。名前・ネットワーク・ボリューム・ポート帯の決定に使う。</td></tr>
+      <tr><td><span class="id">workspace</span></td><td>ユーザー1人に対応する Docker コンテナ1組 (本体 + sidecar) と、その永続ボリューム。</td></tr>
+      <tr><td><span class="id">template</span></td><td><code>templates/&lt;id&gt;/template.json</code> とそのイメージ。ワークスペースの基盤を決める。</td></tr>
+      <tr><td><span class="id">指紋 (fingerprint)</span></td><td>「今日このワークスペースを起動するならこうなる」という仕様全体のハッシュ12文字。コンテナの再作成判定に使う。</td></tr>
+      <tr><td><span class="id">pairing link</span></td><td>OpenCode が発行するワンタイムのログイン URL (<code>…/auth/connect/&lt;token&gt;</code>)。</td></tr>
+    </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="s2">
+  <h2><span class="n">2</span>コンポーネント</h2>
+  <div class="tw">
+    <table>
+    <thead><tr><th>名前</th><th>イメージ / 実体</th><th>役割</th></tr></thead>
+    <tbody>
+      <tr><td><span class="id">devhub-portal</span></td><td><code>devhub/portal:latest</code> (platform/Dockerfile, python:3.12-slim)</td><td>ログイン、ユーザー管理、ワークスペースの起動・停止、Docker 操作、アイドル監視。FastAPI + Jinja2 + SQLite。</td></tr>
+      <tr><td><span class="id">devhub/base:latest</code></span></td><td><code>base/Dockerfile</code> (ubuntu:24.04)</td><td>共通基盤。git・python3・Node 22・uv・<code>/usr/local/bin/opencode</code>・起動スクリプト・ユーザー <code>dev</code> (uid/gid 1000)。</td></tr>
+      <tr><td><span class="id">devhub/&lt;template&gt;:latest</span></td><td><code>templates/&lt;id&gt;/Dockerfile</code></td><td>base を継承し <code>starter/</code> を <code>/opt/starter/</code> に置き、依存をイメージ内に入れておく。</td></tr>
+      <tr><td><span class="id">templates/</span></td><td>ホストのディレクトリ (portal に <code>:ro</code> で bind mount)</td><td><code>template.json</code> と starter 一式。portal は起動時に読み込む。</td></tr>
+      <tr><td><span class="id">devhub-home-&lt;user&gt;</span></td><td>Docker named volume</td><td><code>/home/dev</code> そのもの。プロジェクトと OpenCode のデータ。</td></tr>
+      <tr><td><span class="id">devhub_devhub-portal-data</span></td><td>Docker named volume</td><td><code>/data</code>。<code>portal.db</code> と <code>session-secret</code>。</td></tr>
+      <tr><td>スクリプト</td><td><code>scripts/start-platform.ps1</code>・<code>build-images.sh</code>・<code>devhub-network.ps1</code>・<code>smoke-test.sh</code></td><td>WSL 側の準備、イメージビルド、ファイアウォール規則、統合テスト。</td></tr>
+    </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="s3">
+  <h2><span class="n">3</span>コンテナ作成の仕組み</h2>
+
+  <h3 id="s3-1"><span class="n">3.1</span>名前と ID の割り当て</h3>
+  <p>ユーザー作成時に <code>slot = MAX(slot)+1</code> が決まり、そこからすべての識別子が一意に決まる。ユーザー名を変更しても slot は変わらないため、ポート帯とボリューム名が安定する。</p>
+  <pre><code>container_name = "devhub-ws-"     + username
+network        = "devhub-net-"    + username
+volume         = "devhub-home-"   + username
+base_port      = WORKSPACE_PORT_BASE + (slot - 1) * WORKSPACE_SLOT_STRIDE   # 30000 + (slot-1)*10
+opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成、DB に保存</code></pre>
+  <p><code>opencode_password</code> は OpenCode サーバーの Basic 認証パスワード。ユーザーには見せず、portal だけがコンテナ内実行 (<code>exec</code>) に渡す。</p>
+
+  <h3 id="s3-2"><span class="n">3.2</span>作成シーケンス</h3>
+  <figure>
+    <svg viewBox="0 0 960 560" role="img" aria-label="ワークスペース コンテナ作成のシーケンス">
+      <g>
+        <rect class="cap" x="30" y="18" width="120" height="34"/><text class="t" x="46" y="40">ブラウザ</text>
+        <rect class="cap portal" x="240" y="18" width="120" height="34"/><text class="t" x="256" y="40">portal</text>
+        <rect class="cap" x="440" y="18" width="120" height="34"/><text class="t" x="456" y="40">SQLite</text>
+        <rect class="cap" x="640" y="18" width="130" height="34"/><text class="t" x="652" y="40">Docker daemon</text>
+        <rect class="cap" x="812" y="18" width="128" height="34"/><text class="t" x="820" y="40">devhub-ws-user</text>
+      </g>
+      <g>
+        <path class="life" d="M90 52 V540"/><path class="life" d="M300 52 V540"/><path class="life" d="M500 52 V540"/>
+        <path class="life" d="M705 52 V540"/><path class="life" d="M876 52 V540"/>
+      </g>
+      <path class="ln flow" d="M90 84 L300 84"/><text class="m" x="96" y="78">1 POST /workspace/start (csrf)</text>
+      <rect class="box" x="236" y="98" width="128" height="34"/><text class="s" x="244" y="113">同時起動上限 8 を</text><text class="s" x="244" y="127">確認 (3.4)</text>
+      <path class="ln" d="M300 148 L500 148"/><text class="s" x="306" y="142">2 workspace 行 (base_port / password)</text>
+      <path class="ln" d="M300 182 L705 182"/><text class="s" x="306" y="176">3 指紋計算 + 既存コンテナ照会</text>
+      <path class="ln" d="M705 216 L876 216"/><text class="s" x="712" y="210">4 不一致→削除 / 停止→start</text>
+      <path class="ln" d="M300 250 L705 250"/><text class="s" x="306" y="244">5 network・volume・sidecar 確保</text>
+      <path class="ln" d="M705 284 L876 284"/><text class="s" x="712" y="278">6 containers.run(…)</text>
+      <rect class="box" x="800" y="298" width="150" height="46"/><text class="s" x="808" y="313">tini → devhub-start</text><text class="s" x="808" y="327">→ gosu dev → serve</text><text class="s" x="808" y="341">opencode :4096</text>
+      <path class="ln" d="M300 366 L876 366"/><text class="s" x="306" y="360">7 wait_ready: TCP + GET / &lt; 500 (最大 90 秒)</text>
+      <path class="ln flow" d="M90 400 L300 400"/><text class="m" x="96" y="394">8 GET /workspace/pair</text>
+      <path class="ln" d="M300 434 L876 434"/><text class="s" x="306" y="428">9 opencode pair → cookie → 303 deep link (7章)</text>
+      <path class="ln flow" d="M90 468 L876 468"/><text class="m" x="96" y="462">10 OpenCode セッションを開く</text>
+      <rect class="box" x="236" y="486" width="128" height="34"/><text class="s" x="244" y="501">status=running、</text><text class="s" x="244" y="515">last_active 更新</text>
+      <path class="ln" d="M300 486 L500 486"/>
+    </svg>
+    <figcaption>図 2 — 起動は「作成」と「既存の再利用」の両方を扱う。同一の <code>POST /workspace/start</code> が、存在しなければ作成、停止中なら起動、指紋が古ければ再作成を行う。</figcaption>
+  </figure>
+
+  <p><code>DockerManager.start()</code> の実際の順序:</p>
+  <ol>
+    <li><code>_ensure_image</code> — イメージが無ければ pull。</li>
+    <li><code>_ensure_network</code> — <code>devhub-net-&lt;user&gt;</code> を bridge で作成 (ラベル付き)。</li>
+    <li><code>_ensure_volume</code> — <code>devhub-home-&lt;user&gt;</code> を作成 (ラベル付き)。</li>
+    <li><code>_workspace_env</code> — テンプレートの <code>env</code> に <code>OPENCODE_PASSWORD</code> と <code>LLM_*</code> を合成。<strong>空文字の項目は渡さない。</strong></li>
+    <li><code>_config_fingerprint</code> — 指紋を計算 (3.3)。</li>
+    <li>既存コンテナがあれば指紋を比較。古ければ <code>_remove_stack_containers</code> で本体と sidecar を削除。</li>
+    <li><code>_start_sidecars</code> — sidecar を同一ネットワークに <code>aliases=[name]</code> で起動。</li>
+    <li>本体が無ければ <code>containers.run</code>、停止中なら <code>container.start()</code>。</li>
+  </ol>
+
+  <h3 id="s3-3"><span class="n">3.3</span>設定指紋と再作成</h3>
+  <p>イメージの更新や LLM 設定の変更は、既存コンテナには反映されない。portal は「今この瞬間に起動するならできる仕様」をハッシュして、コンテナのラベル <code>devhub.config</code> と比べる。違えばその場で作り直す。これが「イメージは常に latest なのに古い環境が残る」問題の対策になっている。</p>
+  <pre><code>指紋 = sha256(json({
+  image:    イメージID (template.image),
+  ports:    { "5173/tcp": 30001, … },        # container ポート → ホストポート
+  env:      コンテナに渡す全環境変数,
+  memory:   WORKSPACE_MEMORY,  cpus: WORKSPACE_CPUS,  pids: WORKSPACE_PIDS,
+  sidecars: [ { name, image(イメージID), env, command,
+                volumes: ["devhub-home-user-db-data:/var/lib/postgresql/data"],
+                memory, cpus, pids }, … ]
+}, sort_keys=True))[:12]</code></pre>
+  <figure>
+    <svg viewBox="0 0 960 330" role="img" aria-label="設定指紋による再作成判定">
+      <rect class="box portal" x="24" y="36" width="180" height="52"/><text class="t" x="36" y="58">start(ws, settings)</text><text class="s" x="36" y="76">指紋 = sha256(...)[:12]</text>
+      <path class="ln flow" d="M204 62 L250 62"/>
+      <rect class="box" x="250" y="36" width="170" height="52"/><text class="t" x="262" y="58">コンテナは存在する?</text><text class="s" x="262" y="76">containers.get(name)</text>
+      <path class="ln" d="M420 62 L470 62"/><text class="s" x="424" y="56">はい</text>
+      <rect class="box" x="470" y="36" width="180" height="52"/><text class="t" x="482" y="58">ラベル devhub.config</text><text class="s" x="482" y="76">== 指紋 ?</text>
+      <path class="ln" d="M650 62 L700 62"/><text class="s" x="654" y="56">一致</text>
+      <rect class="box" x="700" y="36" width="170" height="52"/><text class="t" x="712" y="58">status == running ?</text><text class="s" x="712" y="76">違えば container.start()</text>
+      <path class="ln" d="M870 62 L900 62"/>
+      <rect class="box" x="250" y="128" width="190" height="56"/><text class="t" x="262" y="150">新規作成</text><text class="s" x="262" y="168">network・volume・sidecar</text>
+      <path class="ln" d="M336 88 L336 128"/><text class="s" x="342" y="112">いいえ</text>
+      <rect class="box" x="470" y="128" width="190" height="56"/><text class="t" x="482" y="150">スタック全体を削除</text><text class="s" x="482" y="168">→ 作り直す (volume は保持)</text>
+      <path class="ln" d="M560 88 L560 128"/><text class="s" x="566" y="112">不一致</text>
+      <rect class="box" x="250" y="220" width="190" height="52"/><text class="t" x="262" y="242">sidecar 側も同じ判定</text><text class="s" x="262" y="260">devhub.config が古ければ remove</text>
+      <path class="ln" d="M336 184 L336 220"/>
+      <rect class="box" x="700" y="220" width="170" height="52"/><text class="t" x="712" y="242">そのまま</text><text class="s" x="712" y="260">データはそのまま継続</text>
+      <path class="ln" d="M785 88 L785 220"/>
+      <text class="s" x="24" y="120">sidecar の指紋は本体と同じ値を使う。</text>
+      <text class="s" x="24" y="138">イメージID (digest) を含めるので、</text>
+      <text class="s" x="24" y="156">latest を再ビルドすれば変わる。</text>
+    </svg>
+    <figcaption>図 3 — 指紋が違っても名前付きボリュームは削除しない。コンテナ層だけが作り直され、<code>/home/dev</code> の中身は残る。</figcaption>
+  </figure>
+
+  <h3 id="s3-4"><span class="n">3.4</span>起動条件と制限</h3>
+  <div class="tw">
+    <table>
+    <thead><tr><th>項目</th><th>値</th><th>出所</th><th>効果</th></tr></thead>
+    <tbody>
+      <tr><td>メモリ</td><td><code>2560m</code></td><td><code>WORKSPACE_MEMORY</code></td><td><code>mem_limit</code></td></tr>
+      <tr><td>CPU</td><td><code>1.5</code></td><td><code>WORKSPACE_CPUS</code></td><td><code>nano_cpus = 1.5e9</code></td></tr>
+      <tr><td>プロセス数</td><td><code>1024</code></td><td><code>WORKSPACE_PIDS</code></td><td><code>pids_limit</code> (fork 爆発の抑止)</td></tr>
+      <tr><td>再起動</td><td><code>unless-stopped</code></td><td>portal 固定</td><td>Docker 起動時に自動復帰。ユーザーが停止したもの復帰しない。</td></tr>
+      <tr><td>同時起動上限</td><td><code>8</code></td><td><code>MAX_RUNNING_WORKSPACES</code> / 管理者UI</td><td>超過時は起動を拒否し、稼働中の一覧と経過分を表示。<code>start_blocked</code> を audit。</td></tr>
+      <tr><td>起動待ち</td><td><code>90</code> 秒</td><td><code>WORKSPACE_START_TIMEOUT</code></td><td>TCP 接続 + <code>GET /</code> が 500 未満になるまで 1.5 秒間隔で待機。</td></tr>
+      <tr><td>ラベル</td><td><code>devhub.managed=true</code><br><code>devhub.username</code><br><code>devhub.workspace</code><br><code>devhub.template</code><br><code>devhub.config=&lt;指紋&gt;</code></td><td>portal 固定</td><td>portal が自分たちの作成物だけを列挙・集計できる。sidecar は <code>devhub.workspace</code> で本体に集約される。</td></tr>
+    </tbody>
+    </table>
+  </div>
+  <p class="note"><span class="k">コンテナ乱立の抑制</span>同時起動上限 (8) とアイドル停止 (3.5) の組み合わせで、常時起動するワークスペース数を上限に収める。sidecar は本体と同じ <code>devhub.workspace</code> ラベルを持つため、上限の計算では1ワークスペースとして数える。</p>
+
+  <h3 id="s3-5"><span class="n">3.5</span>アイドル停止と破棄</h3>
+  <p>portal は 60 秒ごとに起動中のワークスペースを1周し、<code>container.stats</code> から CPU 使用率とネットワーク転送量の増分を読む。</p>
+  <div class="tw">
+    <table>
+    <thead><tr><th>条件</th><th>値</th></tr></thead>
+    <tbody>
+      <tr><td>CPU 使用率</td><td>2.0 % 未満</td></tr>
+      <tr><td>ネットワーク増分 (rx+tx)</td><td>4096 B 未満</td></tr>
+      <tr><td>連続回数</td><td>3 回以上 (約3分)</td></tr>
+      <tr><td>最終利用 (<code>last_active</code>) から</td><td><code>IDLE_MINUTES</code> 分 (既定 60、0 で無効)</td></tr>
+      <tr><td>動作</td><td>停止 + <code>status='stopped'</code> + audit <code>idle_stop</code></td></tr>
+    </tbody>
+    </table>
+  </div>
+  <p>ビルドやテスト中は CPU かネットワークが動くので停止しない。静かな待機だけを対象にする。</p>
+  <div class="tw">
+    <table>
+    <caption>破棄の3段階</caption>
+    <thead><tr><th>操作</th><th>消えるもの</th><th>残るもの</th></tr></thead>
+    <tbody>
+      <tr><td>停止 <code>stop()</code></td><td>実行中のプロセス</td><td>コンテナ定義・ボリューム・ネットワーク</td></tr>
+      <tr><td>作り直し <code>remove_main()</code> / 指紋不一致</td><td>コンテナ層の書き込み (<code>/tmp</code> など)</td><td>ボリューム・ネットワーク</td></tr>
+      <tr><td>ユーザー削除 <code>destroy_stack(keep_volume=False)</code></td><td>コンテナ・ネットワーク・<code>devhub.workspace</code> ラベル付きの全ボリューム (sidecar の DB ボリューム含む)</td><td>nothing (DB 行も cascade で削除)</td></tr>
+    </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="s4">
+  <h2><span class="n">4</span>ネットワークとポート</h2>
+  <p>ユーザーごとに専用 bridge ネットワーク (<code>devhub-net-&lt;user&gt;</code>、実測 <code>172.31.1.0/24</code>) を作り、sidecar はその中に <code>aliases=[sidecar名]</code> で入る。本体は sidecar を <code>&lt;sidecar名&gt;:port</code> で呼べる。異なるユーザーのコンテナは同じネットワークに属さない。</p>
+  <p>ホスト側への公開はポートマッピングだけ。slot ごとに10ポートの帯を割り当て、テンプレートの <code>offset</code> 順に並べる。</p>
+  <pre><code>host_port = base_port + offset        base_port = 30000 + (slot - 1) * 10</code></pre>
+  <div class="tw">
+    <table>
+    <caption>slot 1 (admin) の実測値 — docker inspect</caption>
+    <thead><tr><th>テンプレート</th><th>コンテナ内</th><th>offset</th><th>ホスト側</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td>react-vite-fastapi</td><td class="num">4096</td><td class="num">0</td><td class="num">30000</td><td>OpenCode サーバー</td></tr>
+      <tr><td>react-vite-fastapi</td><td class="num">5173</td><td class="num">1</td><td class="num">30001</td><td>Vite dev server</td></tr>
+      <tr><td>react-vite-fastapi</td><td class="num">8000</td><td class="num">2</td><td class="num">30002</td><td>FastAPI</td></tr>
+      <tr><td>fastapi</td><td class="num">8000</td><td class="num">1</td><td class="num">30001</td><td>FastAPI</td></tr>
+      <tr><td>nextjs</td><td class="num">3000</td><td class="num">1</td><td class="num">30001</td><td>Next.js</td></tr>
+    </tbody>
+    </table>
+  </div>
+  <p><code>offset 0</code> は OpenCode の予約。テンプレートが offset 0 を宣言していなければ、portal が <code>{"name":"OpenCode","container":4096,"offset":0}</code> を自動で挿入する。slot 2 のユーザーは 30010 以降を使う。</p>
+  <p class="note"><span class="k">LAN への出し方</span>WSL を <code>mirrored</code> モードにすると、WSL 内の公開ポートが Windows と同じ LAN IP で聞こえる (<code>scripts/devhub-network.ps1</code> が Hyper-V / 従来ファイアウォール規則を作る)。portal 自身は <code>network_mode: host</code> で 8080 を聞く。</p>
+</section>
+
+<section id="s5">
+  <h2><span class="n">5</span>データとディレクトリ</h2>
+
+  <h3 id="s5-1"><span class="n">5.1</span>ホスト側 (WSL 内) の保存場所</h3>
+  <div class="tw">
+    <table>
+    <thead><tr><th>種類</th><th>名前 / パス</th><th>中身</th><th>寿命</th></tr></thead>
+    <tbody>
+      <tr><td>named volume</td><td><code>devhub_devhub-portal-data</code> → <code>/data</code></td><td><code>portal.db</code> (+<code>-wal</code> <code>-shm</code>)、<code>session-secret</code></td><td>portal 削除でも残る (compose 管理)</td></tr>
+      <tr><td>named volume</td><td><code>devhub-home-&lt;user&gt;</code> → <code>/var/lib/docker/volumes/devhub-home-&lt;user&gt;/_data</code> → コンテナの <code>/home/dev</code></td><td>プロジェクト一式 + OpenCode の設定・DB・ログ</td><td>ユーザー削除まで</td></tr>
+      <tr><td>named volume</td><td><code>devhub-home-&lt;user&gt;-&lt;sidecar&gt;-&lt;mount名&gt;</code></td><td>sidecar のデータ (既定名 <code>data</code>)</td><td>ユーザー削除まで</td></tr>
+      <tr><td>bind mount (ro)</td><td><code>./templates</code> → <code>/templates</code></td><td><code>template.json</code> と starter</td><td>ホストのファイルそのもの</td></tr>
+      <tr><td>bind mount</td><td><code>/var/run/docker.sock</code> → <code>/var/run/docker.sock</code></td><td>portal → Docker API</td><td>portal だけ</td></tr>
+      <tr><td>イメージ層</td><td><code>devhub/base</code> + <code>devhub/&lt;template&gt;</code></td><td>ツール群と <code>/opt/starter</code></td><td>再ビルド / 再作成で初期化</td></tr>
+    </tbody>
+    </table>
+  </div>
+
+  <h3 id="s5-2"><span class="n">5.2</span>ワークスペース コンテナ内のツリー</h3>
+  <p>左がイメージ層 (読み取り専用扱い・再作成で初期化)、右が名前付きボリューム (永続)。境界はマウント1点、<code>/home/dev</code>。</p>
+  <figure>
+    <svg viewBox="0 0 980 660" role="img" aria-label="ワークスペース コンテナ内のディレクトリ構成">
+      <rect class="grp img" x="20" y="20" width="390" height="600"/>
+      <text class="t" x="34" y="42">イメージ層</text>
+      <text class="s" x="34" y="58">devhub/base + devhub/&lt;template&gt; / 再作成で初期化</text>
+
+      <text class="t" x="40" y="92">/usr/local/bin/opencode</text>
+      <text class="s" x="40" y="108">OpenCode CLI (単一バイナリ)</text>
+      <text class="t" x="40" y="136">/usr/local/bin/devhub-start</text>
+      <text class="t" x="40" y="156">/usr/local/bin/devhub-start-dev</text>
+      <text class="s" x="40" y="172">ENTRYPOINT: tini → devhub-start (root)</text>
+      <text class="t" x="40" y="200">/usr/local/lib/devhub/configure.py</text>
+      <text class="m" x="40" y="218">→ opencode.json を毎回書き直す</text>
+      <text class="t" x="40" y="250">/opt/starter/</text>
+      <text class="s" x="40" y="266">← template image が COPY</text>
+      <text class="s" x="56" y="286">Makefile  README.md  .gitignore</text>
+      <text class="s" x="56" y="304">backend/app/main.py  requirements.txt</text>
+      <text class="s" x="56" y="322">frontend/ …  node_modules/</text>
+      <text class="m" x="40" y="348">→ 初回のみ workspace/ へコピー</text>
+      <text class="s" x="40" y="364">(コピー時に .git は削除、以降は触らない)</text>
+      <text class="s" x="40" y="390">node_modules はビルド済みで同梱</text>
+      <text class="s" x="40" y="406">(pip は --break-system-packages で global)</text>
+      <text class="t" x="40" y="436">/usr/bin/tini  /usr/sbin/gosu</text>
+      <text class="s" x="40" y="452">node 22 / uv / python3 / git / rg / jq</text>
+      <text class="s" x="40" y="478">user dev  uid=gid=1000</text>
+      <text class="s" x="40" y="494">HOME=/home/dev  WORKDIR=/home/dev/workspace</text>
+      <text class="s" x="40" y="520">ENTRYPOINT 起動順</text>
+      <text class="s" x="40" y="538">1 tini → devhub-start (root)</text>
+      <text class="s" x="40" y="554">2 starter を workspace に1回だけ copy</text>
+      <text class="s" x="40" y="570">3 chown -R dev:dev /home/dev</text>
+      <text class="s" x="40" y="586">4 gosu dev → devhub-start-dev</text>
+      <text class="s" x="40" y="602">5 opencode serve :4096 (0.0.0.0)</text>
+
+      <path class="ln" d="M430 30 L430 630" stroke-dasharray="3 5" style="marker-end:none"/>
+      <text class="m" x="430" y="330" transform="rotate(-90 430 330)">volume マウント /home/dev</text>
+
+      <rect class="vol" x="470" y="20" width="490" height="600"/>
+      <text class="t" x="486" y="42">名前付きボリューム devhub-home-&lt;user&gt;</text>
+      <text class="s" x="486" y="58">→ /home/dev (rw) / 再作成でも残る</text>
+
+      <text class="t" x="486" y="92">/home/dev/</text>
+      <text class="s" x="486" y="108">.bashrc  .profile  (uid 1000 = dev)</text>
+
+      <text class="t" x="486" y="140">workspace/</text>
+      <text class="m" x="620" y="140">← 実作業ディレクトリ (WORKDIR)</text>
+      <text class="s" x="506" y="160">.devhub-initialized   初回シード済み印</text>
+      <text class="s" x="506" y="178">Makefile  README.md  .gitignore</text>
+      <text class="s" x="506" y="196">backend/  frontend/  (node_modules 含む)</text>
+      <text class="s" x="506" y="214">.git/   ユーザー (OpenCode) が作成</text>
+      <text class="s" x="506" y="232">OpenCode のセッションはこの directory が root</text>
+
+      <text class="t" x="486" y="266">.config/opencode/opencode.json</text>
+      <text class="m" x="760" y="266">← 起動ごとに再生成</text>
+      <text class="s" x="506" y="284">providers.local / model / enabled_providers</text>
+      <text class="t" x="486" y="312">.config/opencode/service.json</text>
+      <text class="s" x="506" y="328">OpenCode が service 起動で書く</text>
+
+      <text class="t" x="486" y="360">.local/share/opencode/opencode.db</text>
+      <text class="m" x="790" y="360">← セッション本文</text>
+      <text class="s" x="506" y="378">+ opencode.db-wal  opencode.db-shm</text>
+      <text class="s" x="506" y="396">セッション・メッセージ・権限・ファイル状態</text>
+
+      <text class="t" x="486" y="428">.local/share/opencode/log/opencode.log</text>
+      <text class="t" x="486" y="452">.local/share/opencode/shell/&lt;hash&gt;/sh_*.out</text>
+      <text class="s" x="506" y="468">ツール実行の出力バッファ</text>
+      <text class="t" x="486" y="492">.local/share/opencode/repos/</text>
+      <text class="t" x="486" y="516">.local/state/opencode/pty  service.json</text>
+      <text class="t" x="486" y="540">.cache/  .npm/</text>
+      <text class="s" x="486" y="560">永続: プロジェクト・OpenCode の全状態</text>
+      <text class="s" x="486" y="578">消える: /tmp など /home/dev 外の書き込み</text>
+      <text class="s" x="486" y="596">ユーザー削除時のみ volume.remove(force=True)</text>
+    </svg>
+    <figcaption>図 4 — コンテナ内の実測ツリー (devhub-ws-admin / react-vite-fastapi)。イメージ層は再作成で初期化され、永続データはすべて <code>/home/dev</code> に閉じ込められている。</figcaption>
+  </figure>
+
+  <h3 id="s5-3"><span class="n">5.3</span>初期化と永続性</h3>
+  <p>プロジェクトのシードは <strong>1回だけ</strong>。<code>/home/dev/workspace/.devhub-initialized</code> があれば何もせず、ユーザーの作業内容はそのまま立ち上がる。</p>
+  <pre><code># /usr/local/bin/devhub-start  (root で実行)
+mkdir -p /home/dev/workspace
+if [ ! -e /home/dev/workspace/.devhub-initialized ]; then
+  cp -a /opt/starter/. /home/dev/workspace/     # テンプレートを初回だけ展開
+  rm -rf /home/dev/workspace/.git               # 実体の無い .git は捨てる
+  touch /home/dev/workspace/.devhub-initialized
+fi
+chown -R dev:dev /home/dev
+exec gosu dev /usr/local/bin/devhub-start-dev</code></pre>
+  <div class="tw">
+    <table>
+    <caption>永続性マトリクス</caption>
+    <thead><tr><th>場所</th><th>保存先</th><th>コンテナ再作成</th><th>イメージ再ビルド</th><th>ユーザー削除</th></tr></thead>
+    <tbody>
+      <tr><td><code>/home/dev/workspace</code></td><td>named volume</td><td>残る</td><td>残る</td><td>消える</td></tr>
+      <tr><td><code>/home/dev/.local/share/opencode/opencode.db</code></td><td>named volume</td><td>残る</td><td>残る</td><td>消える</td></tr>
+      <tr><td><code>/home/dev/.config/opencode/opencode.json</code></td><td>named volume (再生成)</td><td>起動時に再生成</td><td>起動時に再生成</td><td>消える</td></tr>
+      <tr><td><code>/opt/starter</code></td><td>イメージ層</td><td>再コピーはしない</td><td>更新される (ただし workspace は初期化されない)</td><td>消える</td></tr>
+      <tr><td><code>/tmp</code>・<code>/var</code> など home 外</td><td>コンテナ層</td><td>消える</td><td>消える</td><td>消える</td></tr>
+      <tr><td>sidecar の DB</td><td><code>devhub-home-&lt;user&gt;-&lt;sidecar&gt;-&lt;mount&gt;</code></td><td>残る</td><td>残る</td><td>消える</td></tr>
+    </tbody>
+    </table>
+  </div>
+  <p class="warn"><span class="k">注意</span>テンプレートの starter を更新しても、既存ワークスペースの <code>workspace/</code> には自動で反映されない (シードは1回だけ)。既存ユーザーへ反映するには、そのユーザーのボリュームを消すか、コンテナ内で手動に更新する。</p>
+</section>
+
+<section id="s6">
+  <h2><span class="n">6</span>設定の伝播</h2>
+  <figure>
+    <svg viewBox="0 0 960 300" role="img" aria-label="設定がコンテナまで伝播する経路">
+      <rect class="box" x="20" y="40" width="150" height="56"/><text class="t" x="32" y="62">.env</text><text class="s" x="32" y="80">ホスト上の既定値</text>
+      <path class="ln" d="M170 68 L200 68"/>
+      <rect class="box portal" x="200" y="40" width="150" height="56"/><text class="t" x="212" y="62">Config</text><text class="s" x="212" y="80">portal 起動時に読込</text>
+      <path class="ln" d="M350 68 L380 68"/>
+      <rect class="box" x="380" y="40" width="170" height="56"/><text class="t" x="392" y="62">settings テーブル</text><text class="s" x="392" y="80">管理者UIで上書き</text>
+      <path class="ln" d="M550 68 L580 68"/>
+      <rect class="box" x="580" y="40" width="170" height="56"/><text class="t" x="592" y="62">_workspace_env()</text><text class="s" x="592" y="80">空値は除外</text>
+      <path class="ln" d="M750 68 L780 68"/>
+      <rect class="box" x="780" y="40" width="160" height="56"/><text class="t" x="792" y="62">コンテナ env</text><text class="s" x="792" y="80">OPENCODE_PASSWORD 含む</text>
+      <path class="ln" d="M860 96 L860 140"/>
+      <rect class="box" x="700" y="140" width="240" height="56"/><text class="t" x="712" y="162">configure.py</text><text class="s" x="712" y="180">起動ごとに /home/dev/.config で実行</text>
+      <path class="ln" d="M700 168 L670 168"/>
+      <rect class="box vol" x="430" y="140" width="240" height="56"/><text class="t" x="442" y="162">opencode.json</text><text class="s" x="442" y="180">providers.local / enabled_providers</text>
+      <path class="ln" d="M430 168 L400 168"/>
+      <rect class="box" x="200" y="140" width="200" height="56"/><text class="t" x="212" y="162">OpenCode サーバー</text><text class="s" x="212" y="180">:4096 でモデルを利用</text>
+      <path class="ln" d="M300 196 L300 224"/>
+      <rect class="box img" x="180" y="224" width="240" height="46"/><text class="s" x="192" y="242">sidecar には spec.env + LLM_* だけ渡す</text><text class="s" x="192" y="258">OPENCODE_PASSWORD は渡さない</text>
+      <text class="s" x="20" y="120">管理者UI の保存 = settings 更新。指紋が変わるので次回起動で再作成。</text>
+    </svg>
+    <figcaption>図 5 — <code>.env</code> は既定値、正は DB の <code>settings</code>。LLM 設定を変えると指紋が変わり、次回起動でコンテナが作り直される。</figcaption>
+  </figure>
+  <div class="tw">
+    <table>
+    <caption>コンテナに渡る環境変数</caption>
+    <thead><tr><th>名前</th><th>既定</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td><code>OPENCODE_PASSWORD</code></td><td>作成時に生成</td><td>OpenCode サーバーの Basic 認証</td></tr>
+      <tr><td><code>LLM_BASE_URL</code></td><td>空</td><td>空ならプロバイダを定義しない (モデルなしで起動)</td></tr>
+      <tr><td><code>LLM_MODEL_ID</code> / <code>LLM_MODEL_NAME</code></td><td><code>coder</code> / 空</td><td>モデル ID と表示名</td></tr>
+      <tr><td><code>LLM_API_KEY</code></td><td>空</td><td>設定時のみ <code>settings.apiKey = "{env:LLM_API_KEY}"</code></td></tr>
+      <tr><td><code>LLM_CONTEXT</code> / <code>LLM_OUTPUT</code></td><td><code>32768</code> / <code>8192</code></td><td>コンテキストと出力の上限</td></tr>
+      <tr><td><code>LLM_TOOLS</code> / <code>LLM_REASONING</code> / <code>LLM_VISION</code></td><td><code>true</code> / <code>false</code> / <code>false</code></td><td>capabilities (画像入力は vision で <code>["text","image"]</code>)</td></tr>
+      <tr><td><code>LLM_LOCAL_ONLY</code></td><td><code>true</code></td><td><code>enabled_providers: ["local"]</code> で OpenCode 組み込みの外部プロバイダを隠す</td></tr>
+      <tr><td><code>LLM_PROVIDER_NAME</code></td><td><code>Local LLM</code></td><td>プロバイダ表示名</td></tr>
+      <tr><td>template.json の <code>env</code></td><td>—</td><td>テンプレート固有の変数 (同名なら LLM_* が優先)</td></tr>
+    </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="s7">
+  <h2><span class="n">7</span>認証とセッション</h2>
+  <p>2層になっている。ポータルは署名付き Cookie (<code>session</code>、SameSite=Lax、HttpOnly) でログイン状態を保つ。OpenCode サーバーは Basic 認証 (<code>dev</code> / <code>opencode_password</code>) を使い、ワンタイムの pairing link でブラウザにセッション Cookie を配る。</p>
+  <figure>
+    <svg viewBox="0 0 960 430" role="img" aria-label="OpenCode セッションの確立手順">
+      <rect class="cap" x="34" y="18" width="120" height="34"/><text class="t" x="50" y="40">ブラウザ</text>
+      <rect class="cap portal" x="250" y="18" width="120" height="34"/><text class="t" x="266" y="40">portal</text>
+      <rect class="cap" x="480" y="18" width="150" height="34"/><text class="t" x="492" y="40">opencode (容器内)</text>
+      <rect class="cap" x="700" y="18" width="150" height="34"/><text class="t" x="712" y="40">curl (容器内)</text>
+      <path class="life" d="M94 52 V410"/><path class="life" d="M310 52 V410"/><path class="life" d="M555 52 V410"/><path class="life" d="M775 52 V410"/>
+      <path class="ln flow" d="M94 84 L310 84"/><text class="m" x="100" y="78">GET /workspace/pair</text>
+      <path class="ln" d="M310 118 L555 118"/><text class="s" x="316" y="112">exec opencode pair --url http://host:30000</text>
+      <path class="ln" d="M555 152 L310 152"/><text class="s" x="330" y="146">https://host:30000/auth/connect/&lt;token&gt;</text>
+      <path class="ln" d="M310 186 L775 186"/><text class="s" x="316" y="180">exec curl -s -D - &lt;link&gt;  (10秒)</text>
+      <path class="ln" d="M775 220 L310 220"/><text class="s" x="330" y="214">Set-Cookie: opencode_session_30000=&lt;value&gt;</text>
+      <rect class="box" x="236" y="234" width="150" height="52"/><text class="s" x="244" y="250">名前と値を検証</text><text class="s" x="244" y="266">opencode_session_&lt;公開port&gt;</text><text class="s" x="244" y="280">[A-Za-z0-9._-]{1,512}</text>
+      <path class="ln flow" d="M310 306 L94 306"/><text class="m" x="100" y="300">303 + Set-Cookie → /server/&lt;base64url(origin)&gt;/session/&lt;id&gt;</text>
+      <path class="ln flow" d="M94 340 L555 340"/><text class="m" x="100" y="334">GET deep link (cookie 添付) → 200</text>
+      <text class="s" x="34" y="372">サーバー側で行うのは「宣言済みホスト」か「プライベートアドレス」のときだけ。</text>
+      <text class="s" x="34" y="390">それ以外 (Host ヘッダー由来のホスト) はブラウザ側 handoff にフォールバックし、</text>
+      <text class="s" x="34" y="408">ワンタイムトークンをヘッダーの指す先へ送らない。</text>
+    </svg>
+    <figcaption>図 6 — pairing をコンテナ内で適用し、発行されたセッション Cookie を portal が直接ブラウザに渡す。ブラウザは未認証状態で OpenCode のページを開かない (未認証応答は 401 + <code>WWW-Authenticate: Basic</code> で、一時的なログインダイアログの原因になっていた)。</figcaption>
+  </figure>
+  <ul>
+    <li>セッションは <code>/home/dev/workspace</code> を root にするものを再利用し、無ければ <code>POST /api/session</code> で <code>title: "DevHub"</code> を作成する。</li>
+    <li>deep link は <code>http://&lt;host&gt;:&lt;port&gt;/server/&lt;base64url(origin)&gt;/session/&lt;session id&gt;</code>。</li>
+    <li>Cookie の寿命は OpenCode と同じ 30 日。コンテナが公開ホストに到達できない場合は <code>open_session.html</code> が pairing link を適用してから遷移する。</li>
+    <li>OpenCode のポートへ直接アクセスした場合、Basic 認証のユーザー名は <code>dev</code>、パスワードは DB の <code>opencode_password</code> (ダッシュボードの「OpenCode パスワード」)。</li>
+  </ul>
+</section>
+
+<section id="s8">
+  <h2><span class="n">8</span>データベース</h2>
+  <p>SQLite (<code>/data/portal.db</code>、WAL)。portal だけが書く。</p>
+  <div class="tw">
+    <table>
+    <thead><tr><th>テーブル</th><th>列</th></tr></thead>
+    <tbody>
+      <tr><td><code>users</code></td><td><code>id</code>, <code>username</code> UNIQUE, <code>display_name</code>, <code>password_hash</code> (scrypt), <code>is_admin</code>, <code>slot</code> UNIQUE, <code>template_id</code>, <code>created_at</code></td></tr>
+      <tr><td><code>workspaces</code></td><td><code>id</code>, <code>user_id</code> UNIQUE → users ON DELETE CASCADE, <code>template_id</code>, <code>container_name</code> UNIQUE, <code>network</code> UNIQUE, <code>volume</code> UNIQUE, <code>base_port</code> UNIQUE, <code>opencode_password</code>, <code>status</code> (<code>stopped</code> / <code>running</code> / <code>starting</code> / <code>missing</code> / <code>unknown</code>), <code>last_active</code>, <code>created_at</code></td></tr>
+      <tr><td><code>settings</code></td><td><code>key</code> PRIMARY KEY, <code>value</code> — <code>public_host</code>, <code>idle_minutes</code>, <code>max_running_workspaces</code>, <code>llm_*</code> (12 項目)</td></tr>
+      <tr><td><code>audit</code></td><td><code>id</code>, <code>created_at</code> (UTC ISO), <code>actor</code>, <code>action</code>, <code>detail</code></td></tr>
+    </tbody>
+    </table>
+  </div>
+  <p>audit の action: <code>create_admin</code> <code>create_user</code> <code>delete_user</code> <code>save_settings</code> <code>login</code> <code>login_failed</code> <code>login_throttled</code> <code>workspace_start</code> <code>workspace_stop</code> <code>workspace_pair</code> <code>admin_workspace_start</code> <code>admin_workspace_stop</code> <code>start_blocked</code> <code>idle_stop</code>。</p>
+  <p>セッション署名は <code>SESSION_SECRET</code> があればそれ、無ければ <code>/data/session-secret</code> に 48 バイトを生成して保存 (portal 再作成でもログインが維持される)。</p>
+</section>
+
+<section id="s9">
+  <h2><span class="n">9</span>テンプレート仕様</h2>
+  <pre><code>templates/&lt;id&gt;/
+  template.json      # portal が読む定義
+  Dockerfile         # FROM devhub/base:latest + COPY starter/ /opt/starter/
+  starter/           # 初回シードされるプロジェクト</code></pre>
+  <div class="tw">
+    <table>
+    <caption>template.json のフィールド</caption>
+    <thead><tr><th>キー</th><th>型</th><th>規則</th></tr></thead>
+    <tbody>
+      <tr><td><code>id</code></td><td>string</td><td>省略時はディレクトリ名。</td></tr>
+      <tr><td><code>name</code> / <code>description</code></td><td>string</td><td>UI 表示用。</td></tr>
+      <tr><td><code>image</code></td><td>string</td><td>必須。存在しなければ pull。指紋にイメージIDを含める。</td></tr>
+      <tr><td><code>ports[]</code></td><td>array</td><td><code>container</code> は 1–65535、<code>offset</code> は 0–255。<code>offset 0</code> が無ければ OpenCode (4096) を自動挿入。<code>name</code> 省略時は <code>port-&lt;container&gt;</code>。</td></tr>
+      <tr><td><code>sidecars[]</code></td><td>array</td><td><code>name</code> (必須・alias 名)、<code>image</code>、<code>command</code>、<code>env</code>、<code>volumes[]</code> (<code>target</code> 必須、<code>name</code> 既定 <code>data</code>)、<code>memory</code> (既定 512m)、<code>cpus</code> (既定 0.5)、<code>pids</code> (既定 256)。</td></tr>
+      <tr><td><code>env</code></td><td>object</td><td>コンテナにそのまま渡す (空値は除外)。</td></tr>
+    </tbody>
+    </table>
+  </div>
+  <p>不正な定義 (型違い、範囲外ポート、<code>name</code の無い sidecar) はそのテンプレートを<strong>スキップ</strong>する。1ファイルの誤字で portal が起動不能にならない。読み込みは portal 起動時1回 (<code>DEVHUB_TEMPLATES_DIR</code>、既定 <code>/templates</code>)。</p>
+  <p>starter の依存はイメージ側に入れる (<code>pip install --break-system-packages</code> は global、<code>npm install</code> は <code>/opt/starter/frontend</code>)。ボリュームへコピー後もそのまま動くため、初回起動時にネットワークが要らない。</p>
+</section>
+
+<section id="s10">
+  <h2><span class="n">10</span>セキュリティ制御</h2>
+  <div class="tw">
+    <table>
+    <thead><tr><th>脅威</th><th>制御</th></tr></thead>
+    <tbody>
+      <tr><td>ユーザーが Docker を直接操作</td><td>Docker ソケットは portal のみ。ユーザーコンテナには渡さない。</td></tr>
+      <tr><td>ユーザー間のデータアクセス</td><td>ユーザーごとに named volume・bridge network・ポート帯。UID 1000 (<code>dev</code>) 固定で host mount はしない。</td></tr>
+      <tr><td>総当たりログイン</td><td>CSRF トークン必須 + ユーザー名+クライアントIP で 60 秒中 10 回まで (超過は <code>login_throttled</code> を audit)。ハッシュは scrypt。</td></tr>
+      <tr><td>CSRF (全 POST)</td><td>セッション内 <code>csrf</code> と <code>hmac.compare_digest</code>。ログイン・ログアウト・設定保存・ユーザー操作すべて。</td></tr>
+      <tr><td>セッション固定化</td><td>ログイン成功時にセッションを破棄して再発行。ログアウト時は DB の OpenCode パスワードを除去。</td></tr>
+      <tr><td>Host ヘッダーで pairing トークンを外部へ飛ばす</td><td>サーバー側 pairing は「管理者が宣言したホスト」か「プライベートアドレス / localhost」だけ。宣言値は保存時・使用時に <code>^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$</code> で検証。</td></tr>
+      <tr><td>ワークスペースが portal の Cookie を上書き</td><td>転送する Cookie は名前 <code>opencode_session_&lt;公開ポート&gt;</code> と値 <code>[A-Za-z0-9._-]{1,512}</code> を検証。不一致は拒否。</td></tr>
+      <tr><td>外部モデルへのアクセス</td><td><code>LLM_LOCAL_ONLY=true</code> (既定) で <code>enabled_providers: ["local"]</code>。</td></tr>
+      <tr><td>リソース枯渇</td><td>mem / cpus / pids limit、同時起動上限、アイドル停止。</td></tr>
+      <tr><td>SQL インジェクション</td><td>全クエリがパラメータ化。DDL に文字列補間なし。</td></tr>
+      <tr><td>コマンドインジェクション</td><td>コンテナ内実行はすべて list 引数 (shell 経由なし)。</td></tr>
+    </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="s11">
+  <h2><span class="n">11</span>運用と検証</h2>
+  <pre><code>scripts/start-platform.ps1        # WSL 起動 → イメージビルド → compose up → 規則 → 健康確認
+scripts/build-images.sh           # devhub/base → 各テンプレートイメージ
+scripts/devhub-network.ps1        # Hyper-V / 従来ファイアウォール規則 (-Check / -Remove)
+scripts/smoke-test.sh             # 起動→ログイン→CSRF拒否→ワークスペース起動→pair→Cookie→deep link→spoofed Host
+wsl -d devhub -u dev -e bash -lc 'docker compose -f compose.platform.yaml up -d --build'
+curl http://localhost:8080/healthz   # {"status":"ok","templates":3,"running_workspaces":[…]}</code></pre>
+  <p>smoke test はテストユーザー <code>test</code> を作って削除する (home volume も削除)。実行前に <code>DEVHUB_ADMIN_PASSWORD</code> が必要。</p>
+  <div class="tw">
+    <table>
+    <thead><tr><th>確認項目</th><th>期待</th></tr></thead>
+    <tbody>
+      <tr><td>ログイン (不正 CSRF)</td><td>400 <code>リクエストが古くなりました。</code></td></tr>
+      <tr><td>pair 応答</td><td>303 + <code>opencode_session_&lt;port&gt;</code> Cookie + <code>/server/…/session/…</code></td></tr>
+      <tr><td>deep link</td><td>200 (ログインダイアログなし)</td></tr>
+      <tr><td><code>Host: spoofed.example.com</code> で pair</td><td>303、レスポンス中に当該ホストが現れない</td></tr>
+      <tr><td>誤パスワード 11 回目</td><td><code>ログイン試行が多すぎます。1分待ってから再試行してください。</code></td></tr>
+    </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="s12">
+  <h2><span class="n">12</span>既知の制約</h2>
+  <ul>
+    <li>portal とプレビューは HTTP 平文。LAN 外に出すなら TLS ターミネーションを別に置く。</li>
+    <li>portal は Docker ソケットを持つ = そのホストの管理者相当。portal 自体は LAN 公開しない。</li>
+    <li>WSL の <code>mirrored</code> + <code>firewall=false</code> 中は、WSL 内の公開ポートが Windows ファイアウォールの対象外。規則は <code>-Profile Any</code> なので、接続先が <code>Public</code> 分類だとその LAN 上の誰でもプレビューポートに到達できる。接続先を <code>Private</code> に分類するか、ルーター側でセグメントを絞る (Hyper-V 規則に宛先制限なし)。</li>
+    <li>イメージは <code>:latest</code> 参照。再現性が必要なら digest で固定する。</li>
+    <li>starter の更新は既存ワークスペースへ自動反映されない (5.3)。</li>
+    <li>OpenCode のバージョンはイメージビルド時に <code>opencode.ai</code> から取得 (<code>latest</code>、チェックサムなし)。</li>
+  </ul>
+</section>
+
+</main>
+</div>
+
+<footer>
+  <div class="wrap">
+    根拠: platform/app/{main,db,docker_manager,config,templates_repo}.py・base/{Dockerfile,start.sh,start-dev.sh,configure.py}・templates/*/template.json・compose.platform.yaml、および devhub-ws-admin の docker inspect とコンテナ内実測 (commit 6ead538 のコード / 2026-11-24)。
+  </div>
+</footer>
+
+</body>
+</html>
