@@ -9,8 +9,9 @@
 #
 # Usage:
 #   .\scripts\devhub-network.ps1            # publish (elevated)
-#   .\scripts\devhub-network.ps1 -Check     # report status only (no elevation)
-#   .\scripts\devhub-network.ps1 -Remove    # remove rules and portproxy entries
+#   .\scripts\devhub-network.ps1 -Check             # report status only (no elevation)
+#   .\scripts\devhub-network.ps1 -PortalOnly        # open only the portal port
+#   .\scripts\devhub-network.ps1 -Remove            # remove rules and portproxy entries
 #
 # The WSL firewall setting is read from %USERPROFILE%\.wslconfig:
 #   [wsl2]
@@ -24,7 +25,8 @@ param(
     [int]$PortStart = 30000,
     [int]$PortEnd = 30149,
     [switch]$Remove,
-    [switch]$Check
+    [switch]$Check,
+    [switch]$PortalOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -138,16 +140,20 @@ Get-NetFirewallRule -DisplayName $portalRule -ErrorAction SilentlyContinue | Rem
 New-NetFirewallRule -DisplayName $portalRule -Direction Inbound -Action Allow -Protocol TCP `
     -LocalPort $PortalPort -Profile Any -Description "DevHub portal" | Out-Null
 
-Get-NetFirewallRule -DisplayName $workspaceRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName $workspaceRule -Direction Inbound -Action Allow -Protocol TCP `
-    -LocalPort "$PortStart-$PortEnd" -Profile Any -Description "DevHub workspace ports" | Out-Null
+if (-not $PortalOnly) {
+    Get-NetFirewallRule -DisplayName $workspaceRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    New-NetFirewallRule -DisplayName $workspaceRule -Direction Inbound -Action Allow -Protocol TCP `
+        -LocalPort "$PortStart-$PortEnd" -Profile Any -Description "DevHub workspace ports" | Out-Null
+}
 
 if ($mode -eq "mirrored" -and $hasHyperVRules) {
     Get-NetFirewallHyperVRule -Name "DevHub-*" -ErrorAction SilentlyContinue | Remove-NetFirewallHyperVRule
     New-NetFirewallHyperVRule -Name "DevHub-Portal" -DisplayName "DevHub Portal" -Direction Inbound `
         -VMCreatorId $wslVmCreatorId -Protocol TCP -LocalPorts @("$PortalPort") -Action Allow | Out-Null
-    New-NetFirewallHyperVRule -Name "DevHub-Workspaces" -DisplayName "DevHub Workspaces" -Direction Inbound `
-        -VMCreatorId $wslVmCreatorId -Protocol TCP -LocalPorts @("$PortStart-$PortEnd") -Action Allow | Out-Null
+    if (-not $PortalOnly) {
+        New-NetFirewallHyperVRule -Name "DevHub-Workspaces" -DisplayName "DevHub Workspaces" -Direction Inbound `
+            -VMCreatorId $wslVmCreatorId -Protocol TCP -LocalPorts @("$PortStart-$PortEnd") -Action Allow | Out-Null
+    }
     Write-Host "Added Hyper-V firewall rules for the WSL VM."
 }
 
@@ -160,7 +166,7 @@ if ($mode -eq "mirrored" -and $config.firewall -eq "false") {
 
 Write-Host ""
 Write-Host "Published portal:      http://<this-host>:$PortalPort"
-Write-Host "Published workspaces:  TCP $PortStart-$PortEnd"
+if (-not $PortalOnly) { Write-Host "Published workspaces:  TCP $PortStart-$PortEnd" }
 if ($mode -eq "nat") {
     Write-Host "Re-run after every WSL restart: the WSL IP changes in nat mode."
 }

@@ -100,6 +100,10 @@ mirrored では、WSL 宛の受信は Hyper-V ファイアウォールで制御�
 `.wslconfig` に `firewall=false` を追加すると WSL のファイアウォールを無効化できます
 （社内 LAN 限定の PoC 向け。本番では規則を追加して有効に戻してください）。
 
+モードに関係なく、Windows ファイアウォールの受信規則 `DevHub Portal`（TCP 8080）と
+`DevHub Workspaces`（TCP 30000-30149）も登録します。`firewall=false` の場合はこちらのほうが
+効きます。開発サーバーのポートを開けずにポータルだけ公開する場合は `-PortalOnly` を使います。
+
 状態確認（管理者不要）:
 
 ```powershell
