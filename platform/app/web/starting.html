@@ -9,11 +9,22 @@
   <div id="failure" class="alert hidden">
     起動に時間がかかっています。<a href="/">ダッシュボード</a>から状態を確認し、必要なら再起動してください。
   </div>
+  <div id="ready" class="actions hidden">
+    <a class="button primary" href="/workspace/pair" target="_blank" rel="noopener">OpenCode を開く</a>
+    <a class="button ghost" href="/">ダッシュボードへ</a>
+  </div>
 </section>
 <script>
+  // ?pair=1 のタブは OpenCode を開くための専用タブなので、準備できたらそのまま対話へ進む。
+  // それ以外のタブ(「起動を確認する」や起動 POST の結果)はこのタブに残り、
+  // OpenCode は別タブで開く。
+  const pairTab = new URLSearchParams(window.location.search).get('pair') === '1';
+  // 起動の POST と同時に進み始めるので、しばらくは停止状態を失敗として扱わない。
+  const GRACE_SECONDS = 40;
   const statusEl = document.getElementById('status');
   const bar = document.getElementById('bar');
   const failure = document.getElementById('failure');
+  const ready = document.getElementById('ready');
   let elapsed = 0;
   async function poll() {
     elapsed += 2;
@@ -24,11 +35,16 @@
       statusEl.textContent = `状態: ${data.state} / ${elapsed}秒`;
       if (data.ready) {
         bar.style.width = '100%';
-        statusEl.textContent = '準備できました。OpenCode を開きます…';
-        window.location.href = '/workspace/pair';
+        if (pairTab) {
+          statusEl.textContent = '準備できました。OpenCode を開きます…';
+          window.location.replace('/workspace/pair');
+        } else {
+          statusEl.textContent = '準備できました。';
+          ready.classList.remove('hidden');
+        }
         return;
       }
-      if (['exited', 'dead', 'missing', 'stopped', 'error'].includes(data.state)) {
+      if (elapsed >= GRACE_SECONDS && ['exited', 'dead', 'missing', 'stopped', 'error'].includes(data.state)) {
         failure.classList.remove('hidden');
         return;
       }

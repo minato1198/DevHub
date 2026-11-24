@@ -337,7 +337,7 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
     <li><code>_ensure_image</code> — イメージが無ければ pull。</li>
     <li><code>_ensure_network</code> — <code>devhub-net-&lt;user&gt;</code> を bridge で作成 (ラベル付き)。</li>
     <li><code>_ensure_volume</code> — <code>devhub-home-&lt;user&gt;</code> を作成 (ラベル付き)。</li>
-    <li><code>_workspace_env</code> — テンプレートの <code>env</code> に <code>OPENCODE_PASSWORD</code> と <code>LLM_*</code> を合成。<strong>空文字の項目は渡さない。</strong></li>
+    <li><code>_workspace_env</code> — テンプレートの <code>env</code> に <code>OPENCODE_PASSWORD</code>・<code>LLM_*</code>・表示専用の <code>DEVHUB_*</code> を合成。<strong>空文字の項目は渡さない。</strong></li>
     <li><code>_config_fingerprint</code> — 指紋を計算 (3.3)。</li>
     <li>既存コンテナがあれば指紋を比較。古ければ <code>_remove_stack_containers</code> で本体と sidecar を削除。</li>
     <li><code>_start_sidecars</code> — sidecar を同一ネットワークに <code>aliases=[name]</code> で起動。</li>
@@ -349,15 +349,16 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
   <pre><code>指紋 = sha256(json({
   image:    イメージID (template.image),
   ports:    { "5173/tcp": 30001, … },        # container ポート → ホストポート
-  env:      コンテナに渡す全環境変数,
+  env:      仕様を決める環境変数 (表示専用の DEVHUB_* は除外),
   memory:   WORKSPACE_MEMORY,  cpus: WORKSPACE_CPUS,  pids: WORKSPACE_PIDS,
   sidecars: [ { name, image(イメージID), env, command,
                 volumes: ["devhub-home-user-db-data:/var/lib/postgresql/data"],
                 memory, cpus, pids }, … ]
 }, sort_keys=True))[:12]</code></pre>
+  <p><code>DEVHUB_*</code>(コンテナ名・公開ホスト・プレビューURL)はエージェントへ見せる表示専用なので指紋から除外する。ポータルを別のホスト名で開いただけで起動中のワークスペースを作り直さないためで、値は次回起動時に <code>AGENTS.md</code> 書き込み時に反映される。</p>
   <figure>
     <svg viewBox="0 0 960 330" role="img" aria-label="設定指紋による再作成判定">
-      <rect class="box portal" x="24" y="36" width="180" height="52"/><text class="t" x="36" y="58">start(ws, settings)</text><text class="s" x="36" y="76">指紋 = sha256(...)[:12]</text>
+      <rect class="box portal" x="24" y="36" width="180" height="52"/><text class="t" x="36" y="58">start(ws, settings, host)</text><text class="s" x="36" y="76">指紋 = sha256(...)[:12]</text>
       <path class="ln flow" d="M204 62 L250 62"/>
       <rect class="box" x="250" y="36" width="170" height="52"/><text class="t" x="262" y="58">コンテナは存在する?</text><text class="s" x="262" y="76">containers.get(name)</text>
       <path class="ln" d="M420 62 L470 62"/><text class="s" x="424" y="56">はい</text>
@@ -468,8 +469,8 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
   <h3 id="s5-2"><span class="n">5.2</span>ワークスペース コンテナ内のツリー</h3>
   <p>左がイメージ層 (読み取り専用扱い・再作成で初期化)、右が名前付きボリューム (永続)。境界はマウント1点、<code>/home/dev</code>。</p>
   <figure>
-    <svg viewBox="0 0 980 660" role="img" aria-label="ワークスペース コンテナ内のディレクトリ構成">
-      <rect class="grp img" x="20" y="20" width="390" height="600"/>
+    <svg viewBox="0 0 980 700" role="img" aria-label="ワークスペース コンテナ内のディレクトリ構成">
+      <rect class="grp img" x="20" y="20" width="390" height="640"/>
       <text class="t" x="34" y="42">イメージ層</text>
       <text class="s" x="34" y="58">devhub/base + devhub/&lt;template&gt; / 再作成で初期化</text>
 
@@ -479,7 +480,7 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
       <text class="t" x="40" y="156">/usr/local/bin/devhub-start-dev</text>
       <text class="s" x="40" y="172">ENTRYPOINT: tini → devhub-start (root)</text>
       <text class="t" x="40" y="200">/usr/local/lib/devhub/configure.py</text>
-      <text class="m" x="40" y="218">→ opencode.json を毎回書き直す</text>
+      <text class="m" x="40" y="218">→ opencode.json と workspace/AGENTS.md を再生成</text>
       <text class="t" x="40" y="250">/opt/starter/</text>
       <text class="s" x="40" y="266">← template image が COPY</text>
       <text class="s" x="56" y="286">Makefile  README.md  .gitignore</text>
@@ -498,12 +499,13 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
       <text class="s" x="40" y="554">2 starter を workspace に1回だけ copy</text>
       <text class="s" x="40" y="570">3 chown -R dev:dev /home/dev</text>
       <text class="s" x="40" y="586">4 gosu dev → devhub-start-dev</text>
-      <text class="s" x="40" y="602">5 opencode serve :4096 (0.0.0.0)</text>
+      <text class="s" x="40" y="602">5 git init + 身元設定 → configure.py</text>
+      <text class="s" x="40" y="618">6 opencode serve :4096 (0.0.0.0)</text>
 
-      <path class="ln" d="M430 30 L430 630" stroke-dasharray="3 5" style="marker-end:none"/>
+      <path class="ln" d="M430 30 L430 660" stroke-dasharray="3 5" style="marker-end:none"/>
       <text class="m" x="430" y="330" transform="rotate(-90 430 330)">volume マウント /home/dev</text>
 
-      <rect class="vol" x="470" y="20" width="490" height="600"/>
+      <rect class="vol" x="470" y="20" width="490" height="640"/>
       <text class="t" x="486" y="42">名前付きボリューム devhub-home-&lt;user&gt;</text>
       <text class="s" x="486" y="58">→ /home/dev (rw) / 再作成でも残る</text>
 
@@ -514,9 +516,10 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
       <text class="m" x="620" y="140">← 実作業ディレクトリ (WORKDIR)</text>
       <text class="s" x="506" y="160">.devhub-initialized   初回シード済み印</text>
       <text class="s" x="506" y="178">Makefile  README.md  .gitignore</text>
-      <text class="s" x="506" y="196">backend/  frontend/  (node_modules 含む)</text>
-      <text class="s" x="506" y="214">.git/   ユーザー (OpenCode) が作成</text>
-      <text class="s" x="506" y="232">OpenCode のセッションはこの directory が root</text>
+      <text class="s" x="506" y="196">AGENTS.md   DevHub が起動ごとに更新</text>
+      <text class="m" x="506" y="214">  公開プレビューURL・作業規則・コミット規則</text>
+      <text class="s" x="506" y="232">backend/  frontend/  (node_modules 含む)</text>
+      <text class="s" x="506" y="250">.git/   起動時に init、身元は &lt;user&gt;@devhub.local</text>
 
       <text class="t" x="486" y="266">.config/opencode/opencode.json</text>
       <text class="m" x="760" y="266">← 起動ごとに再生成</text>
@@ -552,7 +555,19 @@ if [ ! -e /home/dev/workspace/.devhub-initialized ]; then
   touch /home/dev/workspace/.devhub-initialized
 fi
 chown -R dev:dev /home/dev
-exec gosu dev /usr/local/bin/devhub-start-dev</code></pre>
+exec gosu dev /usr/local/bin/devhub-start-dev
+
+# /usr/local/bin/devhub-start-dev  (dev で実行)
+if [ ! -d "$HOME/workspace/.git" ]; then
+  git init -q --initial-branch=main /home/dev/workspace   # 初回だけ (失敗しても起動は止めない)
+fi
+if [ -z "$(git config --global user.name)" ] || [ -z "$(git config --global user.email)" ]; then
+  git config --global user.name  "${DEVHUB_USERNAME:-dev}"   # 既存の設定は尊重
+  git config --global user.email "${DEVHUB_USERNAME:-dev}@devhub.local"
+fi
+git config --global init.defaultBranch main
+python3 /usr/local/lib/devhub/configure.py               # opencode.json + AGENTS.md
+exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
   <div class="tw">
     <table>
     <caption>永続性マトリクス</caption>
@@ -561,6 +576,7 @@ exec gosu dev /usr/local/bin/devhub-start-dev</code></pre>
       <tr><td><code>/home/dev/workspace</code></td><td>named volume</td><td>残る</td><td>残る</td><td>消える</td></tr>
       <tr><td><code>/home/dev/.local/share/opencode/opencode.db</code></td><td>named volume</td><td>残る</td><td>残る</td><td>消える</td></tr>
       <tr><td><code>/home/dev/.config/opencode/opencode.json</code></td><td>named volume (再生成)</td><td>起動時に再生成</td><td>起動時に再生成</td><td>消える</td></tr>
+      <tr><td><code>/home/dev/workspace/AGENTS.md</code></td><td>named volume (部分再生成)</td><td>BEGIN/END ブロック内だけ再生成</td><td>BEGIN/END ブロック内だけ再生成</td><td>消える</td></tr>
       <tr><td><code>/opt/starter</code></td><td>イメージ層</td><td>再コピーはしない</td><td>更新される (ただし workspace は初期化されない)</td><td>消える</td></tr>
       <tr><td><code>/tmp</code>・<code>/var</code> など home 外</td><td>コンテナ層</td><td>消える</td><td>消える</td><td>消える</td></tr>
       <tr><td>sidecar の DB</td><td><code>devhub-home-&lt;user&gt;-&lt;sidecar&gt;-&lt;mount&gt;</code></td><td>残る</td><td>残る</td><td>消える</td></tr>
@@ -582,7 +598,7 @@ exec gosu dev /usr/local/bin/devhub-start-dev</code></pre>
       <path class="ln" d="M550 68 L580 68"/>
       <rect class="box" x="580" y="40" width="170" height="56"/><text class="t" x="592" y="62">_workspace_env()</text><text class="s" x="592" y="80">空値は除外</text>
       <path class="ln" d="M750 68 L780 68"/>
-      <rect class="box" x="780" y="40" width="160" height="56"/><text class="t" x="792" y="62">コンテナ env</text><text class="s" x="792" y="80">OPENCODE_PASSWORD 含む</text>
+      <rect class="box" x="780" y="40" width="160" height="56"/><text class="t" x="792" y="62">コンテナ env</text><text class="s" x="792" y="80">OPENCODE_PASSWORD・DEVHUB_*</text>
       <path class="ln" d="M860 96 L860 140"/>
       <rect class="box" x="700" y="140" width="240" height="56"/><text class="t" x="712" y="162">configure.py</text><text class="s" x="712" y="180">起動ごとに /home/dev/.config で実行</text>
       <path class="ln" d="M700 168 L670 168"/>
@@ -609,6 +625,7 @@ exec gosu dev /usr/local/bin/devhub-start-dev</code></pre>
       <tr><td><code>LLM_LOCAL_ONLY</code></td><td><code>true</code></td><td><code>enabled_providers: ["local"]</code> で OpenCode 組み込みの外部プロバイダを隠す</td></tr>
       <tr><td><code>LLM_PROVIDER_NAME</code></td><td><code>Local LLM</code></td><td>プロバイダ表示名</td></tr>
       <tr><td>template.json の <code>env</code></td><td>—</td><td>テンプレート固有の変数 (同名なら LLM_* が優先)</td></tr>
+      <tr><td><code>DEVHUB_CONTAINER</code> <code>DEVHUB_USERNAME</code> <code>DEVHUB_PUBLIC_HOST</code> <code>DEVHUB_BASE_PORT</code> <code>DEVHUB_PORTS</code> <code>DEVHUB_TEMPLATE_ID</code></td><td>起動情報から生成</td><td>表示専用 (指紋には含めない)。コンテナ内の <code>AGENTS.md</code> と git の身元 (<code>&lt;user&gt;@devhub.local</code>) を書き直す材料。<code>DEVHUB_PORTS</code> は <code>name:container:host</code> の <code>|</code> 区切り。</td></tr>
     </tbody>
     </table>
   </div>
@@ -643,6 +660,7 @@ exec gosu dev /usr/local/bin/devhub-start-dev</code></pre>
     <li>deep link は <code>http://&lt;host&gt;:&lt;port&gt;/server/&lt;base64url(origin)&gt;/session/&lt;session id&gt;</code>。</li>
     <li>Cookie の寿命は OpenCode と同じ 30 日。コンテナが公開ホストに到達できない場合は <code>open_session.html</code> が pairing link を適用してから遷移する。</li>
     <li>OpenCode のポートへ直接アクセスした場合、Basic 認証のユーザー名は <code>dev</code>、パスワードは DB の <code>opencode_password</code> (ダッシュボードの「OpenCode パスワード」)。</li>
+    <li>「起動して開く」は <code>POST /workspace/start</code> を送り返し、応答が <code>ready</code> になったら <code>window.open</code> で OpenCode を <strong>別タブ</strong>へ開く。<code>pair=1</code> を付けたタブだけが遷移し、呼び出し元は <code>/workspace/starting</code> かダッシュボードに残る。同一タブで遷移させないのは、OpenCode が <code>/</code> へリダイレクトするとダッシュボードが失われ、起動中のワークスペースを止められなくなるため。</li>
   </ul>
 </section>
 
@@ -655,7 +673,7 @@ exec gosu dev /usr/local/bin/devhub-start-dev</code></pre>
     <tbody>
       <tr><td><code>users</code></td><td><code>id</code>, <code>username</code> UNIQUE, <code>display_name</code>, <code>password_hash</code> (scrypt), <code>is_admin</code>, <code>slot</code> UNIQUE, <code>template_id</code>, <code>created_at</code></td></tr>
       <tr><td><code>workspaces</code></td><td><code>id</code>, <code>user_id</code> UNIQUE → users ON DELETE CASCADE, <code>template_id</code>, <code>container_name</code> UNIQUE, <code>network</code> UNIQUE, <code>volume</code> UNIQUE, <code>base_port</code> UNIQUE, <code>opencode_password</code>, <code>status</code> (<code>stopped</code> / <code>running</code> / <code>starting</code> / <code>missing</code> / <code>unknown</code>), <code>last_active</code>, <code>created_at</code></td></tr>
-      <tr><td><code>settings</code></td><td><code>key</code> PRIMARY KEY, <code>value</code> — <code>public_host</code>, <code>idle_minutes</code>, <code>max_running_workspaces</code>, <code>llm_*</code> (12 項目)</td></tr>
+      <tr><td><code>settings</code></td><td><code>key</code> PRIMARY KEY, <code>value</code> — <code>public_host</code>, <code>idle_minutes</code>, <code>max_running_workspaces</code>, <code>llm_*</code> (11 項目)</td></tr>
       <tr><td><code>audit</code></td><td><code>id</code>, <code>created_at</code> (UTC ISO), <code>actor</code>, <code>action</code>, <code>detail</code></td></tr>
     </tbody>
     </table>

@@ -10,11 +10,113 @@ def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+# Markers of the block DevHub owns inside the workspace's AGENTS.md.
+DEVHUB_BEGIN = "<!-- BEGIN DEVHUB -->"
+DEVHUB_END = "<!-- END DEVHUB -->"
+
+
+def parse_ports(raw: str) -> list[tuple[str, int, int]]:
+    """Parse DEVHUB_PORTS ("Name:container:host|...") into port rows."""
+    rows: list[tuple[str, int, int]] = []
+    for item in raw.split("|"):
+        parts = item.split(":")
+        if len(parts) != 3:
+            continue
+        name, container, host = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        try:
+            rows.append((name or f"port {container}", int(container), int(host)))
+        except ValueError:
+            continue
+    return rows
+
+
+def current_branch(workspace: Path) -> str:
+    """Branch name from .git/HEAD, or "" when detached or unreadable."""
+    try:
+        head = (workspace / ".git" / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
+
+
+def devhub_block(workspace: Path) -> str:
+    container = env("DEVHUB_CONTAINER", "devhub-workspace")
+    host = env("DEVHUB_PUBLIC_HOST", "localhost")
+    ports = parse_ports(env("DEVHUB_PORTS"))
+    rows = "\n".join(
+        f"| {name} | `{container_port}` | <http://{host}:{host_port}> |"
+        for name, container_port, host_port in ports
+    )
+    branch = current_branch(workspace)
+    if branch:
+        git_start = f"`/home/dev/workspace` は git リポジトリ(現在のブランチ `{branch}`)。"
+    elif (workspace / ".git").exists():
+        git_start = "`/home/dev/workspace` は git リポジトリだが HEAD がブランチを指していない。`git status` で状態を確認してから作業する。"
+    else:
+        git_start = "`/home/dev/workspace` はまだ git リポジトリではない。最初に `git init -b main` する。"
+    return f"""{DEVHUB_BEGIN} DevHub がワークスペース起動ごとにこのブロックを書き換えます。ブロックの外は自由に編集してよい。
+
+# このワークスペースについて
+
+あなたは DevHub の Docker コンテナ `{container}` の中(Linux、ユーザー `dev`)で作業している。
+プロジェクトディレクトリは `{workspace}`。あなたが実行するコマンドはすべてこのコンテナの中で動く。
+`/home/dev` は永続 volume なので、ファイルはここに置けば再起動後も残る。
+
+## 画面の見せ方(重要)
+
+ユーザーのブラウザはあなたの `localhost` / `127.0.0.1` に到達できない。コンテナのポートは DevHub が下の URL に公開している。
+
+| 名前 | コンテナ内ポート | ユーザーが見る URL |
+|---|---|---|
+{rows}
+
+- 開発サーバーを起動したら、必ず上の公開 URL を提示する。`http://localhost:5173` のようなローカル URL をユーザーに開かせない。
+- サーバーは `0.0.0.0` にバインドする(`uvicorn --host 0.0.0.0`、`npm run dev -- --host 0.0.0.0`)。`localhost` 限定だと公開 URL 経由で開けない。
+- 動作確認は自分で行う。`curl -s http://127.0.0.1:<コンテナ内ポート>/...` で応答を確認してから報告する。
+- 表の OpenCode 行は DevHub が開く画面なので、あなたが触ったり案内したりしない。
+
+## セッション内で完結させる
+
+- インストール・サーバー起動・動作確認をユーザーに依頼しない。あなたがコンテナ内で実行する。
+- 長時間走るサーバーは裏で動かす(`nohup make web > /tmp/web.log 2>&1 &`)。起動を待ってセッションを止めるのではなく、裏で走らせてから次の作業へ進む。ログは `/tmp` に置く。
+- 起動コマンドはリポジトリの `Makefile` や `package.json` のスクリプトから選ぶ(`make api` / `make web` など)。
+- ファイルは `/home/dev` 以下にだけ書く。ホストマシンや Windows のパスには書かない。
+
+## git
+
+- {git_start} コミットの身元(`user.name` / `user.email`)は設定済みなので `git commit` はそのまま動く。
+- 着手したら最初に雛形をコミットし(`git add -A && git commit -m "初期テンプレート"`)、以降は機能が動くようになった地点ごとに `git add -A && git commit -m "<何をしたか: なぜ>"` で区切る。1セッションで複数コミットしてよい。
+- コミットメッセージは日本語でよい。1行目は命令形で要約し、必要なら空行を挟んで本文を書く。
+- `git push`、`commit --amend`、`reset --hard`、`rebase` など履歴を書き換える操作は、ユーザーが明示的に頼んだときだけ。
+- `.env`、パスワード、APIキーをコミットしない。秘密がファイルに現れたら `.gitignore` に追加してから作業する。
+{DEVHUB_END}
+"""
+
+
+def write_agents_md(workspace: Path) -> None:
+    """Refresh the DevHub block in AGENTS.md, keeping everything the user wrote."""
+    workspace.mkdir(parents=True, exist_ok=True)
+    path = workspace / "AGENTS.md"
+    block = devhub_block(workspace)
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    rest = existing
+    if DEVHUB_BEGIN in existing:
+        head, _, tail = existing.partition(DEVHUB_BEGIN)
+        _, closed, after = tail.partition(DEVHUB_END)
+        # An unterminated block is DevHub's own text too: drop it instead of
+        # stacking a second copy on top of it.
+        rest = (head + after).strip() if closed else head.strip()
+    body = block if not rest else f"{block}\n{rest}\n"
+    path.write_text(body, encoding="utf-8")
+    print(f"wrote {path}")
+
+
 def main() -> None:
     home = Path(os.environ.get("HOME", "/home/dev"))
     config_dir = home / ".config" / "opencode"
     config_dir.mkdir(parents=True, exist_ok=True)
     config_path = config_dir / "opencode.json"
+    workspace = home / "workspace"
 
     base_url = env("LLM_BASE_URL").rstrip("/")
     model_id = env("LLM_MODEL_ID", "coder") or "coder"
@@ -62,6 +164,7 @@ def main() -> None:
 
     config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
     print(f"wrote {config_path}")
+    write_agents_md(workspace)
 
 
 if __name__ == "__main__":

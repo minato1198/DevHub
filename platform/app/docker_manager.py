@@ -89,8 +89,9 @@ class DockerManager:
         except NotFound:
             return self.client.volumes.create(name, labels=self._labels(ws))
 
-    def _workspace_env(self, ws, template: dict, settings: dict) -> dict[str, str]:
+    def _workspace_env(self, ws, template: dict, settings: dict, public_host: str = "") -> dict[str, str]:
         env = {str(k): str(v) for k, v in template.get("env", {}).items()}
+        host = (public_host or settings.get("public_host") or "localhost").strip().lower()
         env.update(
             {
                 "OPENCODE_PASSWORD": ws["opencode_password"],
@@ -105,6 +106,18 @@ class DockerManager:
                 "LLM_REASONING": settings.get("llm_reasoning", "false"),
                 "LLM_VISION": settings.get("llm_vision", "false"),
                 "LLM_LOCAL_ONLY": settings.get("llm_local_only", "true"),
+                # What the workspace tells its own agent about how it is reached.
+                # Display-only: kept out of the config fingerprint so reaching the
+                # portal through another host does not recreate a running stack.
+                "DEVHUB_CONTAINER": ws["container_name"],
+                "DEVHUB_USERNAME": ws["container_name"].removeprefix("devhub-ws-"),
+                "DEVHUB_TEMPLATE_ID": ws["template_id"],
+                "DEVHUB_BASE_PORT": str(ws["base_port"]),
+                "DEVHUB_PUBLIC_HOST": host,
+                "DEVHUB_PORTS": "|".join(
+                    f"{port['name']}:{port['container']}:{ws['base_port'] + port['offset']}"
+                    for port in template["ports"]
+                ),
             }
         )
         return {k: v for k, v in env.items() if v != ""}
@@ -146,7 +159,7 @@ class DockerManager:
         payload = {
             "image": self._image_id(template["image"]),
             "ports": ports,
-            "env": env,
+            "env": {k: v for k, v in env.items() if not k.startswith("DEVHUB_")},
             "memory": self.cfg.WORKSPACE_MEMORY,
             "cpus": self.cfg.WORKSPACE_CPUS,
             "pids": self.cfg.WORKSPACE_PIDS,
@@ -157,14 +170,14 @@ class DockerManager:
 
     # ------------------------------------------------------------------ lifecycle
 
-    def start(self, ws, settings: dict) -> None:
+    def start(self, ws, settings: dict, public_host: str = "") -> None:
         template = self.template(ws["template_id"])
         image = template["image"]
         self._ensure_image(image)
         network = self._ensure_network(ws)
         self._ensure_volume(ws["volume"], ws)
 
-        env = self._workspace_env(ws, template, settings)
+        env = self._workspace_env(ws, template, settings, public_host)
         fingerprint = self._config_fingerprint(ws, template, env)
 
         container = None
@@ -261,9 +274,9 @@ class DockerManager:
             except NotFound:
                 continue
 
-    def restart(self, ws, settings: dict) -> None:
+    def restart(self, ws, settings: dict, public_host: str = "") -> None:
         self.remove_main(ws)
-        self.start(ws, settings)
+        self.start(ws, settings, public_host)
 
     def remove_main(self, ws) -> None:
         try:

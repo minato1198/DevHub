@@ -332,7 +332,7 @@ def workspace_start(request: Request, csrf: str = Form("")):
             back="/",
         )
     try:
-        manager(request).start(workspace, settings)
+        manager(request).start(workspace, settings, public_host(request, settings))
     except Exception as exc:  # docker errors are surfaced to the user
         log.exception("start failed for %s", workspace["container_name"])
         db.set_workspace_status(user["id"], "error")
@@ -378,7 +378,7 @@ def workspace_restart(request: Request, csrf: str = Form("")):
             back="/",
         )
     try:
-        manager(request).restart(workspace, settings)
+        manager(request).restart(workspace, settings, public_host(request, settings))
     except Exception as exc:
         log.exception("restart failed")
         return render(request, "error.html", title="再起動に失敗しました", detail=str(exc)[:800], back="/")
@@ -579,7 +579,7 @@ def admin_start(request: Request, user_id: int, csrf: str = Form("")):
             back="/admin/users",
         )
     try:
-        manager(request).start(workspace, settings)
+        manager(request).start(workspace, settings, public_host(request, settings))
     except Exception as exc:
         log.exception("admin start failed")
         return render(request, "error.html", title="起動に失敗しました", detail=str(exc)[:800], back="/admin/users")
@@ -686,11 +686,13 @@ def admin_save_settings(
     db.save_settings(values)
     db.audit(admin["username"], "save_settings")
     if restart_running:
+        settings = db.get_settings()
+        host = public_host_info(request, settings)[0]
         failures = []
         for workspace in db.list_workspaces():
             if manager(request).status(workspace) == "running":
                 try:
-                    manager(request).restart(workspace, db.get_settings())
+                    manager(request).restart(workspace, settings, host)
                 except Exception as exc:
                     failures.append(f"{workspace['container_name']}: {exc}")
         if failures:

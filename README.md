@@ -30,6 +30,9 @@ Windows Server
 | モデル | `local/qwen3.8-flash-next-iq3_xxs`（Qwen3.8 Flash Next, 131072 ctx / 32000 out, 推論・画像入力対応） |
 | OpenCode | 各コンテナで `opencode serve --hostname 0.0.0.0 --port 4096 --service` |
 | 自動ログイン | ポータルがワークスペース内で `opencode pair --url http://<host>:<port>` を適用し、発行されたセッション Cookie(`opencode_session_<port>`, 30日)をブラウザに渡して `/home/dev/workspace` のセッションへ直接リダイレクト |
+| OpenCode を開く | ダッシュボードのリンクはすべて別タブで開く。「起動して開く」も OpenCode 用のタブを別に開き、このタブはダッシュボードに残る |
+| 決まり事 | 起動ごとに `/home/dev/workspace/AGENTS.md` の DevHub ブロックを書き換え、公開プレビューURL・`0.0.0.0` バインド・コンテナ内完結・コミット規則をエージェントに伝える(ブロックの外はユーザー編集可) |
+| Git | ワークスペースは `git init -b main` 済みで、コミット身元は `<user>@devhub.local`。エージェントが自分でコミットできる |
 | セッション | 未使用のワークスペースセッションがあれば再利用、無ければ `DevHub` タイトルで新規作成。直接URLは `/server/<base64url(origin)>/session/<id>` |
 | ポート | 1ユーザー10個。`30000 + (slot-1)*10` から。offset 0 が OpenCode |
 | 永続化 | `devhub-home-<user>` を `/home/dev` にマウント。プロジェクトは `/home/dev/workspace` |

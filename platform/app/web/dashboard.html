@@ -18,11 +18,11 @@
     <p class="muted">ブラウザで開くと自動的にログインし、<code>/home/dev/workspace</code> の新しいセッションへ引き継ぎます。リンクは1回限り・5分有効です。</p>
     <div class="actions">
       {% if ready %}
-        <a class="button primary" href="/workspace/pair">OpenCode を開く</a>
+        <a class="button primary" href="/workspace/pair" target="_blank" rel="noopener">OpenCode を開く</a>
       {% elif live_status == 'running' %}
-        <a class="button primary" href="/workspace/starting">起動を確認する</a>
+        <a class="button primary" href="/workspace/starting" target="_blank" rel="noopener">起動を確認する</a>
       {% else %}
-        <form method="post" action="/workspace/start" class="inline">
+        <form method="post" action="/workspace/start" class="inline" id="start-form">
           <input type="hidden" name="csrf" value="{{ csrf }}">
           <button type="submit" class="primary">起動して開く</button>
         </form>
@@ -81,7 +81,7 @@
   <section class="card">
     <h2>使い方</h2>
     <ol class="steps">
-      <li>「起動して開く」を押し、OpenCode Web にログインします。</li>
+      <li>「起動して開く」を押すと OpenCode は別タブで開き、このタブはダッシュボードに残ります。</li>
       <li>チャットからファイル編集・ターミナル実行・テスト実行を依頼します。</li>
       <li>開発サーバーは <code>make api</code> / <code>make web</code> などで起動します。</li>
       <li>プレビューURLで画面を確認します。データは <code>/home/dev</code> に残ります。</li>
@@ -89,4 +89,14 @@
     </ol>
   </section>
 </div>
+<script>
+  // 「起動して開く」は OpenCode 用タブを先に開く。ポップアップ扱いにならないよう
+  // クリックの同期処理の中で開き、そのタブが準備完了まで待って対話へ進む。
+  const startForm = document.getElementById('start-form');
+  if (startForm) {
+    startForm.addEventListener('submit', () => {
+      window.open('/workspace/starting?pair=1', '_blank', 'noopener');
+    });
+  }
+</script>
 {% endblock %}
