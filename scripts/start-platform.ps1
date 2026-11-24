@@ -15,7 +15,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-$wslRoot = (& wsl -d $Distro -u dev -- wslpath -a $root).Trim().TrimEnd('/')
+# -e (exec) avoids the shell re-parse that strips backslashes from the Windows path.
+$wslRoot = (& wsl -d $Distro -u dev -e wslpath -a $root).Trim().TrimEnd('/')
 if (-not $wslRoot) { throw "Could not resolve the project path inside WSL." }
 
 $buildFlag = if ($NoBuild) { "" } else { "--build" }
