@@ -1,0 +1,29 @@
+# Start (or update) the DevHub portal inside the devhub distro.
+#
+#   .\scripts\start-platform.ps1              # build and start
+#   .\scripts\start-platform.ps1 -NoBuild     # start existing images
+#
+# The portal listens on PORTAL_PORT (default 8080) using host networking.
+# Publishing to the LAN also needs .\scripts\devhub-network.ps1 as Administrator.
+
+[CmdletBinding()]
+param(
+    [string]$Distro = "devhub",
+    [switch]$NoBuild
+)
+
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+$wslRoot = (& wsl -d $Distro -u dev -- wslpath -a $root).Trim().TrimEnd('/')
+if (-not $wslRoot) { throw "Could not resolve the project path inside WSL." }
+
+$buildFlag = if ($NoBuild) { "" } else { "--build" }
+
+$command = "cd '$wslRoot' && docker compose -f compose.platform.yaml up -d $buildFlag && docker compose -f compose.platform.yaml ps"
+& wsl -d $Distro -u dev -- bash -lc $command
+if ($LASTEXITCODE -ne 0) { throw "docker compose failed." }
+
+Write-Host ""
+Write-Host "Portal: http://localhost:8080 (inside this machine)"
+Write-Host "LAN access: run .\scripts\devhub-network.ps1 from an elevated prompt."

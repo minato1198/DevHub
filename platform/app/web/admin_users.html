@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block title %}ユーザー管理 · DevHub{% endblock %}
+{% block content %}
+{% set labels = {'running': '起動中', 'exited': '停止', 'created': '作成済み', 'paused': '一時停止', 'dead': '異常終了', 'missing': '未作成', 'stopped': '停止', 'error': 'エラー', 'unknown': '不明'} %}
+<div class="page-head">
+  <div>
+    <h1>ユーザー管理</h1>
+    <p class="muted">アカウントとワークスペースの割り当てを管理します。1ユーザーにつき1ワークスペースです。</p>
+  </div>
+  <span class="badge off">{{ users|length }} ユーザー</span>
+  <span class="badge {{ 'warn' if running_limit and running_count >= running_limit else 'ok' }}">
+    起動中 {{ running_count }} / {{ '無制限' if running_limit == 0 else running_limit }}
+  </span>
+</div>
+
+<section class="card">
+  <h2>ユーザーを追加</h2>
+  <form method="post" action="/admin/users" class="form-grid">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>ユーザー名
+      <input type="text" name="username" placeholder="alice" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" required>
+    </label>
+    <label>表示名
+      <input type="text" name="display_name" placeholder="Alice">
+    </label>
+    <label>初期パスワード
+      <input type="text" name="password" minlength="10" required>
+    </label>
+    <label>テンプレート
+      <select name="template_id">
+        {% for id, tpl in templates_map.items() %}
+        <option value="{{ id }}">{{ tpl.name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="checkbox span-2">
+      <input type="checkbox" name="is_admin" value="1"> 管理者権限を付与
+    </label>
+    <div class="span-2">
+      <button type="submit" class="primary">作成</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>ユーザー一覧</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>ユーザー</th><th>テンプレート</th><th>ポート</th><th>状態</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+        <tr>
+          <td>{{ u.slot }}</td>
+          <td>
+            <strong>{{ u.username }}</strong>
+            {% if u.is_admin %}<span class="tag">admin</span>{% endif %}
+            <div class="muted small">{{ u.display_name }}</div>
+          </td>
+          <td>
+            <form method="post" action="/admin/users/{{ u.id }}/template" class="inline">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <select name="template_id" class="compact">
+                {% for id, tpl in templates_map.items() %}
+                <option value="{{ id }}" {{ 'selected' if id == u.template_id else '' }}>{{ tpl.name }}</option>
+                {% endfor %}
+              </select>
+              <button type="submit" class="ghost small-btn">変更</button>
+            </form>
+          </td>
+          <td><code>{{ u.base_port }}</code></td>
+          <td><span class="badge {{ 'ok' if u.workspace_status == 'running' else 'off' }}">{{ labels.get(u.workspace_status, u.workspace_status) }}</span></td>
+          <td class="actions-cell">
+            <form method="post" action="/admin/users/{{ u.id }}/start" class="inline">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="ghost small-btn">起動</button>
+            </form>
+            <form method="post" action="/admin/users/{{ u.id }}/stop" class="inline">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="ghost small-btn">停止</button>
+            </form>
+            <details class="pop">
+              <summary class="small-btn ghost">パスワード</summary>
+              <form method="post" action="/admin/users/{{ u.id }}/password" class="pop-body">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <input type="text" name="password" minlength="10" placeholder="新しいパスワード" required>
+                <button type="submit" class="primary small-btn">更新</button>
+              </form>
+            </details>
+            {% if u.id != user.id %}
+            <details class="pop">
+              <summary class="small-btn ghost danger">削除</summary>
+              <form method="post" action="/admin/users/{{ u.id }}/delete" class="pop-body" onsubmit="return confirm('{{ u.username }} を削除しますか？');">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <label class="checkbox small"><input type="checkbox" name="delete_data" value="1"> home volume も削除</label>
+                <button type="submit" class="primary small-btn danger">削除する</button>
+              </form>
+            </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

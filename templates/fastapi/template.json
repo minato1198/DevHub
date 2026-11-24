@@ -1,0 +1,11 @@
+{
+  "id": "fastapi",
+  "name": "Python / FastAPI",
+  "description": "FastAPI only workspace",
+  "image": "devhub/fastapi:latest",
+  "ports": [
+    { "name": "OpenCode", "container": 4096, "offset": 0 },
+    { "name": "API", "container": 8000, "offset": 1 }
+  ],
+  "sidecars": []
+}

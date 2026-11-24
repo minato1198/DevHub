@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}DevHub{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">Dev<span>Hub</span></a>
+    {% if user %}
+    <nav class="nav">
+      <a href="/">ワークスペース</a>
+      {% if user.is_admin %}
+      <a href="/admin/users">ユーザー</a>
+      <a href="/admin/settings">設定</a>
+      {% endif %}
+    </nav>
+    <div class="who">
+      <span class="who-name">{{ user.display_name or user.username }}</span>
+      <form method="post" action="/logout" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="link">ログアウト</button>
+      </form>
+    </div>
+    {% endif %}
+  </header>
+  <main class="page">
+    {% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

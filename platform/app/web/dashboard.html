@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}ワークスペース · DevHub{% endblock %}
+{% block content %}
+{% set labels = {'running': '起動中', 'exited': '停止', 'created': '作成済み', 'paused': '一時停止', 'dead': '異常終了', 'missing': '未作成', 'stopped': '停止', 'error': 'エラー', 'unknown': '不明'} %}
+<div class="page-head">
+  <div>
+    <h1>ようこそ、{{ user.display_name or user.username }} さん</h1>
+    <p class="muted">テンプレート <strong>{{ template.name if template else workspace.template_id }}</strong> のワークスペース</p>
+  </div>
+  <span class="badge {{ 'ok' if ready else ('warn' if live_status == 'running' else 'off') }}">
+    {{ '利用可能' if ready else labels.get(live_status, live_status) }}
+  </span>
+</div>
+
+<div class="grid">
+  <section class="card">
+    <h2>OpenCode</h2>
+    <p class="muted">ブラウザで開くと自動的にログインします。リンクは1回限り・5分有効です。</p>
+    <div class="actions">
+      {% if ready %}
+        <a class="button primary" href="/workspace/pair">OpenCode を開く</a>
+      {% elif live_status == 'running' %}
+        <a class="button primary" href="/workspace/starting">起動を確認する</a>
+      {% else %}
+        <form method="post" action="/workspace/start" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="primary">起動して開く</button>
+        </form>
+      {% endif %}
+      {% if live_status == 'running' %}
+      <form method="post" action="/workspace/restart" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="ghost">再起動</button>
+      </form>
+      <form method="post" action="/workspace/stop" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="ghost danger">停止</button>
+      </form>
+      {% endif %}
+    </div>
+    <dl class="meta">
+      <dt>URL</dt><dd>{{ opencode_url }}</dd>
+      <dt>コンテナ</dt><dd><code>{{ workspace.container_name }}</code></dd>
+      <dt>ホーム volume</dt><dd><code>{{ workspace.volume }}</code> → <code>/home/dev</code></dd>
+      <dt>ポート範囲</dt><dd>{{ workspace.base_port }} 〜 {{ workspace.base_port + 9 }}</dd>
+      {% if running_limit %}
+      <dt>同時起動</dt><dd>{{ running_count }} / {{ running_limit }} 個</dd>
+      {% endif %}
+    </dl>
+  </section>
+
+  <section class="card">
+    <h2>プレビュー</h2>
+    {% if previews %}
+    <p class="muted">コンテナ内で開発サーバーを起動すると、次のURLで確認できます。</p>
+    <ul class="urls">
+      {% for port in previews %}
+      <li>
+        <span class="port-name">{{ port.name }}</span>
+        <a href="{{ port.url }}" target="_blank" rel="noopener">{{ port.url }}</a>
+        <span class="muted small">container :{{ port.container }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">このテンプレートには公開ポートがありません。</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>モデル</h2>
+    <p class="muted">管理者が設定したローカルLLMが全ワークスペースに適用されます。</p>
+    <dl class="meta">
+      <dt>モデルID</dt><dd><code>{{ settings.llm_model_id }}</code></dd>
+      <dt>表示名</dt><dd>{{ settings.llm_model_name or settings.llm_model_id }}</dd>
+      <dt>接続先</dt><dd>{{ settings.llm_base_url or '未設定' }}</dd>
+      <dt>コンテキスト</dt><dd>{{ settings.llm_context }} tokens</dd>
+    </dl>
+  </section>
+
+  <section class="card">
+    <h2>使い方</h2>
+    <ol class="steps">
+      <li>「起動して開く」を押し、OpenCode Web にログインします。</li>
+      <li>チャットからファイル編集・ターミナル実行・テスト実行を依頼します。</li>
+      <li>開発サーバーは <code>make api</code> / <code>make web</code> などで起動します。</li>
+      <li>プレビューURLで画面を確認します。データは <code>/home/dev</code> に残ります。</li>
+      <li>{{ settings.idle_minutes }}分間アイドル状態が続くと自動停止します。</li>
+    </ol>
+  </section>
+</div>
+{% endblock %}

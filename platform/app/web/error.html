@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}エラー · DevHub{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>{{ title }}</h1>
+  {% if detail %}<pre class="detail">{{ detail }}</pre>{% endif %}
+  <div class="actions">
+    <a class="button primary" href="{{ back or '/' }}">戻る</a>
+    <a class="button ghost" href="/">ダッシュボード</a>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,11 @@
+{
+  "id": "nextjs",
+  "name": "Next.js",
+  "description": "Next.js App Router workspace",
+  "image": "devhub/nextjs:latest",
+  "ports": [
+    { "name": "OpenCode", "container": 4096, "offset": 0 },
+    { "name": "Next.js", "container": 3000, "offset": 1 }
+  ],
+  "sidecars": []
+}

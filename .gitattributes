@@ -1,0 +1,25 @@
+* text=auto eol=lf
+
+# Shell / Docker / config must keep LF (they run inside WSL and containers).
+*.sh       text eol=lf
+Dockerfile text eol=lf
+*.json     text eol=lf
+*.yaml     text eol=lf
+*.yml      text eol=lf
+*.py       text eol=lf
+*.md       text eol=lf
+*.env*     text eol=lf
+
+# Windows scripts stay CRLF.
+*.ps1      text eol=crlf
+*.bat      text eol=crlf
+*.cmd      text eol=crlf
+
+# Binaries
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.tgz binary
+*.zip binary

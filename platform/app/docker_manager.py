@@ -1,0 +1,426 @@
+"""Docker operations for user workspaces.
+
+The portal is the only component that talks to the Docker socket. User
+containers never receive the socket.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import socket
+import time
+import urllib.error
+import urllib.request
+
+import docker
+from docker.errors import APIError, DockerException, NotFound
+
+log = logging.getLogger("devhub.docker")
+
+PAIR_RE = re.compile(r"https?://\S+/auth/connect/\S+")
+MANAGED_LABEL = "devhub.managed"
+# Fingerprint of the container spec the portal would create today. A container
+# carrying a different (or missing) value is stale: it was built from an older
+# template image or older LLM settings, so it is recreated on the next start.
+CONFIG_LABEL = "devhub.config"
+
+
+class WorkspaceError(RuntimeError):
+    pass
+
+
+class DockerManager:
+    def __init__(self, cfg, templates: dict[str, dict]):
+        self.cfg = cfg
+        self.templates = templates
+        self._client: docker.DockerClient | None = None
+        self._idle: dict[str, dict] = {}
+
+    # ------------------------------------------------------------------ helpers
+
+    @property
+    def client(self) -> docker.DockerClient:
+        if self._client is None:
+            self._client = docker.from_env()
+        return self._client
+
+    def template(self, template_id: str) -> dict:
+        template = self.templates.get(template_id)
+        if not template:
+            raise WorkspaceError(f"unknown template: {template_id}")
+        return template
+
+    def _labels(self, ws) -> dict[str, str]:
+        return {
+            MANAGED_LABEL: "true",
+            "devhub.username": ws["container_name"].removeprefix("devhub-ws-"),
+            "devhub.workspace": ws["container_name"],
+            "devhub.template": ws["template_id"],
+        }
+
+    def _ensure_image(self, image: str) -> None:
+        try:
+            self.client.images.get(image)
+        except NotFound:
+            log.info("pulling image %s", image)
+            self.client.images.pull(image)
+
+    def _ensure_network(self, ws):
+        try:
+            return self.client.networks.get(ws["network"])
+        except NotFound:
+            return self.client.networks.create(
+                ws["network"], driver="bridge", labels=self._labels(ws)
+            )
+
+    def _ensure_volume(self, name: str, ws):
+        try:
+            return self.client.volumes.get(name)
+        except NotFound:
+            return self.client.volumes.create(name, labels=self._labels(ws))
+
+    def _workspace_env(self, ws, template: dict, settings: dict) -> dict[str, str]:
+        env = {str(k): str(v) for k, v in template.get("env", {}).items()}
+        env.update(
+            {
+                "OPENCODE_PASSWORD": ws["opencode_password"],
+                "LLM_BASE_URL": settings.get("llm_base_url", ""),
+                "LLM_MODEL_ID": settings.get("llm_model_id", "coder"),
+                "LLM_MODEL_NAME": settings.get("llm_model_name", ""),
+                "LLM_API_KEY": settings.get("llm_api_key", ""),
+                "LLM_CONTEXT": settings.get("llm_context", "32768"),
+                "LLM_OUTPUT": settings.get("llm_output", "8192"),
+                "LLM_PROVIDER_NAME": settings.get("llm_provider_name", "Local LLM"),
+                "LLM_TOOLS": settings.get("llm_tools", "true"),
+                "LLM_REASONING": settings.get("llm_reasoning", "false"),
+                "LLM_VISION": settings.get("llm_vision", "false"),
+                "LLM_LOCAL_ONLY": settings.get("llm_local_only", "true"),
+            }
+        )
+        return {k: v for k, v in env.items() if v != ""}
+
+    def _image_id(self, image: str) -> str:
+        try:
+            return self.client.images.get(image).id
+        except (NotFound, DockerException):
+            return image
+
+    def _sidecar_env(self, spec: dict, env: dict) -> dict[str, str]:
+        merged = {str(k): str(v) for k, v in spec.get("env", {}).items()}
+        merged.update({k: v for k, v in env.items() if k.startswith("LLM_")})
+        return merged
+
+    def _config_fingerprint(self, ws, template: dict, env: dict) -> str:
+        """Hash everything that decides the container spec, image IDs included."""
+        ports = {
+            f"{port['container']}/tcp": ws["base_port"] + port["offset"]
+            for port in template["ports"]
+        }
+        sidecars = [
+            {
+                "name": spec.get("name"),
+                "image": self._image_id(spec["image"]),
+                "env": self._sidecar_env(spec, env),
+                "command": spec.get("command"),
+                "volumes": [
+                    f"{ws['volume']}-{spec.get('name')}-{mount.get('name', 'data')}:{mount['target']}"
+                    for mount in spec.get("volumes", [])
+                ],
+                "memory": spec.get("memory", "512m"),
+                "cpus": str(spec.get("cpus", 0.5)),
+                "pids": int(spec.get("pids", 256)),
+            }
+            for spec in template.get("sidecars", [])
+            if spec.get("name")
+        ]
+        payload = {
+            "image": self._image_id(template["image"]),
+            "ports": ports,
+            "env": env,
+            "memory": self.cfg.WORKSPACE_MEMORY,
+            "cpus": self.cfg.WORKSPACE_CPUS,
+            "pids": self.cfg.WORKSPACE_PIDS,
+            "sidecars": sidecars,
+        }
+        blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+
+    # ------------------------------------------------------------------ lifecycle
+
+    def start(self, ws, settings: dict) -> None:
+        template = self.template(ws["template_id"])
+        image = template["image"]
+        self._ensure_image(image)
+        network = self._ensure_network(ws)
+        self._ensure_volume(ws["volume"], ws)
+
+        env = self._workspace_env(ws, template, settings)
+        fingerprint = self._config_fingerprint(ws, template, env)
+
+        container = None
+        try:
+            container = self.client.containers.get(ws["container_name"])
+        except NotFound:
+            pass
+        if container is not None and container.labels.get(CONFIG_LABEL) != fingerprint:
+            log.info(
+                "recreating %s: template image or workspace settings changed",
+                ws["container_name"],
+            )
+            self._remove_stack_containers(ws)
+            container = None
+
+        self._start_sidecars(ws, template, network, env, fingerprint)
+
+        if container is not None:
+            if container.status != "running":
+                container.start()
+            return
+
+        ports = {}
+        for port in template["ports"]:
+            ports[f"{port['container']}/tcp"] = ws["base_port"] + port["offset"]
+        self.client.containers.run(
+            image,
+            name=ws["container_name"],
+            detach=True,
+            environment=env,
+            volumes={ws["volume"]: {"bind": "/home/dev", "mode": "rw"}},
+            ports=ports,
+            network=network.name,
+            mem_limit=self.cfg.WORKSPACE_MEMORY,
+            nano_cpus=int(self.cfg.WORKSPACE_CPUS * 1_000_000_000),
+            pids_limit=self.cfg.WORKSPACE_PIDS,
+            restart_policy={"Name": "unless-stopped"},
+            labels={**self._labels(ws), CONFIG_LABEL: fingerprint},
+        )
+
+    def _start_sidecars(self, ws, template: dict, network, env: dict, fingerprint: str) -> None:
+        for spec in template.get("sidecars", []):
+            name = spec.get("name")
+            if not name:
+                continue
+            container_name = f"{ws['container_name']}-{name}"
+            try:
+                self._ensure_image(spec["image"])
+                container = self.client.containers.get(container_name)
+                if container.labels.get(CONFIG_LABEL) != fingerprint:
+                    log.info("recreating sidecar %s: workspace config changed", container_name)
+                    container.remove(force=True)
+                else:
+                    if container.status != "running":
+                        container.start()
+                    continue
+            except NotFound:
+                pass
+
+            binds = []
+            for mount in spec.get("volumes", []):
+                volume_name = f"{ws['volume']}-{name}-{mount.get('name', 'data')}"
+                self._ensure_volume(volume_name, ws)
+                binds.append(f"{volume_name}:{mount['target']}")
+
+            env_for_sidecar = self._sidecar_env(spec, env)
+            host_config = self.client.api.create_host_config(
+                binds=binds,
+                restart_policy={"Name": "unless-stopped"},
+                mem_limit=spec.get("memory", "512m"),
+                nano_cpus=int(float(spec.get("cpus", 0.5)) * 1_000_000_000),
+                pids_limit=int(spec.get("pids", 256)),
+            )
+            networking_config = self.client.api.create_networking_config(
+                {network.name: self.client.api.create_endpoint_config(aliases=[name])}
+            )
+            created = self.client.api.create_container(
+                image=spec["image"],
+                name=container_name,
+                environment=env_for_sidecar,
+                command=spec.get("command") or None,
+                host_config=host_config,
+                networking_config=networking_config,
+                labels={**self._labels(ws), CONFIG_LABEL: fingerprint},
+            )
+            self.client.api.start(created["Id"])
+
+    def stop(self, ws) -> None:
+        for name in self._stack_names(ws):
+            try:
+                container = self.client.containers.get(name)
+                if container.status == "running":
+                    container.stop(timeout=20)
+            except NotFound:
+                continue
+
+    def restart(self, ws, settings: dict) -> None:
+        self.remove_main(ws)
+        self.start(ws, settings)
+
+    def remove_main(self, ws) -> None:
+        try:
+            self.client.containers.get(ws["container_name"]).remove(force=True)
+        except NotFound:
+            pass
+
+    def _remove_stack_containers(self, ws) -> None:
+        for name in self._stack_names(ws):
+            try:
+                self.client.containers.get(name).remove(force=True)
+            except NotFound:
+                pass
+
+    def destroy_stack(self, ws, keep_volume: bool = True) -> None:
+        self.stop(ws)
+        self._remove_stack_containers(ws)
+        try:
+            self.client.networks.get(ws["network"]).remove()
+        except NotFound:
+            pass
+        if not keep_volume:
+            try:
+                for volume in self.client.volumes.list(
+                    filters={"label": f"devhub.workspace={ws['container_name']}"}
+                ):
+                    volume.remove(force=True)
+            except (NotFound, APIError):
+                pass
+
+    def _stack_names(self, ws) -> list[str]:
+        names = [ws["container_name"]]
+        try:
+            for container in self.client.containers.list(
+                all=True, filters={"label": f"devhub.workspace={ws['container_name']}"}
+            ):
+                if container.name not in names:
+                    names.append(container.name)
+        except DockerException:
+            pass
+        return names
+
+    # -------------------------------------------------------------------- status
+
+    def running_workspaces(self) -> list[str]:
+        """Workspace container names that are running. Sidecars collapse into their stack."""
+        try:
+            containers = self.client.containers.list(
+                filters={"label": f"{MANAGED_LABEL}=true", "status": "running"}
+            )
+        except DockerException as exc:
+            log.warning("could not list running workspaces: %s", exc)
+            return []
+        names = {c.labels.get("devhub.workspace") or c.name for c in containers}
+        return sorted(names)
+
+    def status(self, ws) -> str:
+        try:
+            container = self.client.containers.get(ws["container_name"])
+            return container.status
+        except NotFound:
+            return "missing"
+        except DockerException as exc:
+            log.warning("status check failed for %s: %s", ws["container_name"], exc)
+            return "unknown"
+
+    def opencode_port(self, ws) -> tuple[str, int] | None:
+        template = self.templates.get(ws["template_id"])
+        if not template:
+            return None
+        for port in template["ports"]:
+            if port["offset"] == 0:
+                return "4096/tcp", ws["base_port"] + port["offset"]
+        return None
+
+    def is_ready(self, ws) -> bool:
+        target = self.opencode_port(ws)
+        if not target:
+            return False
+        _, host_port = target
+        try:
+            with socket.create_connection(("127.0.0.1", host_port), timeout=1.5):
+                pass
+        except OSError:
+            return False
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{host_port}/", headers={"Accept": "text/html"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=2.5) as response:
+                return response.status < 500
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+
+    def wait_ready(self, ws, timeout: int | None = None) -> bool:
+        deadline = time.time() + (timeout or self.cfg.WORKSPACE_START_TIMEOUT)
+        while time.time() < deadline:
+            if self.is_ready(ws):
+                return True
+            time.sleep(1.5)
+        return False
+
+    def pairing_link(self, ws, public_host: str) -> str:
+        template = self.template(ws["template_id"])
+        opencode = next((p for p in template["ports"] if p["offset"] == 0), None)
+        if opencode is None:
+            raise WorkspaceError("template has no OpenCode port")
+        url = f"http://{public_host}:{ws['base_port'] + opencode['offset']}"
+        last_error = ""
+        for _ in range(5):
+            try:
+                container = self.client.containers.get(ws["container_name"])
+                result = container.exec_run(
+                    ["opencode", "pair", "--url", url],
+                    user="dev",
+                    environment={
+                        "HOME": "/home/dev",
+                        "OPENCODE_PASSWORD": ws["opencode_password"],
+                    },
+                    demux=False,
+                )
+                output = (result.output or b"").decode("utf-8", "replace")
+                match = PAIR_RE.search(output)
+                if match:
+                    return match.group(0)
+                last_error = output.strip() or f"exit {result.exit_code}"
+            except (NotFound, APIError, DockerException) as exc:
+                last_error = str(exc)
+            time.sleep(2)
+        raise WorkspaceError(f"could not create pairing link: {last_error[:400]}")
+
+    # --------------------------------------------------------------------- idle
+
+    def activity(self, ws) -> tuple[float, int]:
+        """Return (cpu percent, total network bytes) for a running container."""
+        container = self.client.containers.get(ws["container_name"])
+        stats = container.stats(stream=False)
+        cpu_percent = 0.0
+        try:
+            cpu = stats["cpu_stats"]
+            pre = stats["precpu_stats"]
+            cpu_delta = cpu["cpu_usage"]["total_usage"] - pre["cpu_usage"]["total_usage"]
+            system_delta = cpu.get("system_cpu_usage", 0) - pre.get("system_cpu_usage", 0)
+            online = cpu.get("online_cpus") or len(cpu["cpu_usage"].get("percpu_usage") or [1])
+            if cpu_delta > 0 and system_delta > 0:
+                cpu_percent = (cpu_delta / system_delta) * online * 100.0
+        except (KeyError, TypeError, ZeroDivisionError):
+            cpu_percent = 0.0
+        net_bytes = 0
+        for iface in (stats.get("networks") or {}).values():
+            net_bytes += int(iface.get("rx_bytes", 0)) + int(iface.get("tx_bytes", 0))
+        return cpu_percent, net_bytes
+
+    def track_idle(self, ws, cpu_percent: float, net_bytes: int) -> int:
+        """Update and return the number of consecutive idle observations."""
+        state = self._idle.setdefault(ws["container_name"], {"count": 0, "net": None})
+        previous = state["net"]
+        state["net"] = net_bytes
+        net_delta = 0 if previous is None else max(0, net_bytes - previous)
+        if cpu_percent < 2.0 and net_delta < 4096:
+            state["count"] += 1
+        else:
+            state["count"] = 0
+        return state["count"]
+
+    def reset_idle(self, ws) -> None:
+        self._idle.pop(ws["container_name"], None)

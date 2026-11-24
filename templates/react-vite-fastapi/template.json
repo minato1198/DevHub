@@ -1,0 +1,12 @@
+{
+  "id": "react-vite-fastapi",
+  "name": "React + Vite + FastAPI",
+  "description": "React/Vite frontend and FastAPI backend in one workspace",
+  "image": "devhub/react-vite-fastapi:latest",
+  "ports": [
+    { "name": "OpenCode", "container": 4096, "offset": 0 },
+    { "name": "Web", "container": 5173, "offset": 1 },
+    { "name": "API", "container": 8000, "offset": 2 }
+  ],
+  "sidecars": []
+}

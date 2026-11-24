@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}ログイン · DevHub{% endblock %}
+{% block content %}
+<div class="login-wrap">
+  <section class="card login-card">
+    <h1>DevHub</h1>
+    <p class="muted">開発ワークスペースにログインします。</p>
+    {% if error %}<div class="alert">{{ error }}</div>{% endif %}
+    <form method="post" action="/login" class="stack">
+      <label>ユーザー名
+        <input type="text" name="username" autocomplete="username" autofocus required>
+      </label>
+      <label>パスワード
+        <input type="password" name="password" autocomplete="current-password" required>
+      </label>
+      <button type="submit" class="primary">ログイン</button>
+    </form>
+    <p class="hint">アカウントは管理者が発行します。パスワードを忘れた場合は管理者に依頼してください。</p>
+  </section>
+</div>
+{% endblock %}

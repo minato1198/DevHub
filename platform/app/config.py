@@ -1,0 +1,83 @@
+"""Runtime configuration for the DevHub portal."""
+
+from __future__ import annotations
+
+import os
+import secrets
+from pathlib import Path
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _data_dir() -> Path:
+    candidates = [Path(os.environ.get("DEVHUB_DATA_DIR", "/data")), Path.cwd() / "data"]
+    for path in candidates:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / ".write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return path
+        except OSError:
+            continue
+    raise RuntimeError("no writable data directory; set DEVHUB_DATA_DIR")
+
+
+class Config:
+    def __init__(self) -> None:
+        self.PUBLIC_HOST = os.environ.get("DEVHUB_PUBLIC_HOST", "").strip()
+        self.PORTAL_PORT = _int("PORTAL_PORT", 8080)
+        self.DATA_DIR = _data_dir()
+        self.DB_PATH = self.DATA_DIR / "portal.db"
+        self.SECRET_FILE = self.DATA_DIR / "session-secret"
+        self.TEMPLATES_DIR = Path(os.environ.get("DEVHUB_TEMPLATES_DIR", "/templates"))
+
+        self.ADMIN_USERNAME = os.environ.get("DEVHUB_ADMIN_USER", "admin").strip() or "admin"
+        self.ADMIN_PASSWORD = os.environ.get("DEVHUB_ADMIN_PASSWORD", "")
+        self.ADMIN_DISPLAY_NAME = os.environ.get("DEVHUB_ADMIN_NAME", "Administrator")
+
+        self.WORKSPACE_PORT_BASE = _int("WORKSPACE_PORT_BASE", 30000)
+        self.WORKSPACE_SLOT_STRIDE = _int("WORKSPACE_SLOT_STRIDE", 10)
+        self.WORKSPACE_MEMORY = os.environ.get("WORKSPACE_MEMORY", "2560m")
+        self.WORKSPACE_CPUS = _float("WORKSPACE_CPUS", 1.5)
+        self.WORKSPACE_PIDS = _int("WORKSPACE_PIDS", 1024)
+        self.WORKSPACE_START_TIMEOUT = _int("WORKSPACE_START_TIMEOUT", 90)
+        self.IDLE_MINUTES = _int("IDLE_MINUTES", 60)
+        self.MAX_RUNNING_WORKSPACES = _int("MAX_RUNNING_WORKSPACES", 8)
+
+        self.LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "").strip()
+        self.LLM_MODEL_ID = os.environ.get("LLM_MODEL_ID", "coder").strip() or "coder"
+        self.LLM_MODEL_NAME = os.environ.get("LLM_MODEL_NAME", "").strip()
+        self.LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+        self.LLM_CONTEXT = os.environ.get("LLM_CONTEXT", "32768")
+        self.LLM_OUTPUT = os.environ.get("LLM_OUTPUT", "8192")
+        self.LLM_PROVIDER_NAME = os.environ.get("LLM_PROVIDER_NAME", "Local LLM")
+        self.LLM_TOOLS = os.environ.get("LLM_TOOLS", "true")
+        self.LLM_REASONING = os.environ.get("LLM_REASONING", "false")
+        self.LLM_VISION = os.environ.get("LLM_VISION", "false")
+        self.LLM_LOCAL_ONLY = os.environ.get("LLM_LOCAL_ONLY", "true")
+
+    def session_secret(self) -> str:
+        env = os.environ.get("SESSION_SECRET", "").strip()
+        if env:
+            return env
+        if self.SECRET_FILE.exists():
+            return self.SECRET_FILE.read_text(encoding="utf-8").strip()
+        secret = secrets.token_urlsafe(48)
+        self.SECRET_FILE.write_text(secret, encoding="utf-8")
+        return secret
+
+
+settings = Config()
