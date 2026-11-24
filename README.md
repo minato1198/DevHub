@@ -303,6 +303,7 @@ wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backu
 | 症状 | 確認 |
 | --- | --- |
 | ポータルに LAN から繋がらない | `.\scripts\devhub-network.ps1 -Check` でモードと到達性を確認。mirrored なら Hyper-V ファイアウォール規則、nat なら portproxy と WSL IP を確認 |
+| 数分ごとにポータルごと止まる | WSL が idle で VM を終了させています（`wsl --list --verbose` が Stopped）。`.\scripts\install-keepalive-task.ps1` を登録するか、`.\scripts\keepalive.ps1` を手動で常駐させてください |
 | 起動が `error` になる | `docker logs devhub-ws-<user>`、ポート衝突、イメージの有無を確認 |
 | 「これ以上起動できません」 | 同時起動上限に到達。管理画面のユーザー一覧の「起動中 N / 上限」を確認し、不要なワークスペースを停止するか上限を上げる |
 | ペアリングリンクが作れない | コンテナ内で `opencode serve` が起動しているか、`OPENCODE_PASSWORD` が一致しているか確認 |
