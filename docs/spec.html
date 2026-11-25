@@ -186,6 +186,16 @@ footer .wrap{display:block;padding-bottom:0}
     <li><a href="#s10">10. セキュリティ制御</a></li>
     <li><a href="#s11">11. 運用と検証</a></li>
     <li><a href="#s12">12. 既知の制約</a></li>
+    <li><a href="#s13">13. 複数プロジェクトとポート割当（設計）</a></li>
+    <li class="sub"><a href="#s13-1">13.1 モデル</a></li>
+    <li class="sub"><a href="#s13-2">13.2 ディレクトリ</a></li>
+    <li class="sub"><a href="#s13-3">13.3 ポート割当</a></li>
+    <li class="sub"><a href="#s13-4">13.4 ライフサイクル</a></li>
+    <li class="sub"><a href="#s13-5">13.5 ポートの伝達</a></li>
+    <li class="sub"><a href="#s13-6">13.6 イメージとテンプレート</a></li>
+    <li class="sub"><a href="#s13-7">13.7 データベース</a></li>
+    <li class="sub"><a href="#s13-8">13.8 段階導入</a></li>
+    <li class="sub"><a href="#s13-9">13.9 制約</a></li>
   </ol>
 </nav>
 
@@ -760,6 +770,198 @@ curl http://localhost:8080/healthz   # {"status":"ok","templates":3,"running_wor
     <li>イメージは <code>:latest</code> 参照。再現性が必要なら digest で固定する。</li>
     <li>starter の更新は既存ワークスペースへ自動反映されない (5.3)。</li>
     <li>OpenCode のバージョンはイメージビルド時に <code>opencode.ai</code> から取得 (<code>latest</code>、チェックサムなし)。</li>
+  </ul>
+</section>
+
+<section id="s13">
+  <h2><span class="n">13</span>複数プロジェクトとポート割当（設計）</h2>
+  <p class="note"><span class="k">この章の位置づけ</span>「1ユーザー1コンテナ」は変えずに、その中で複数のアプリを並行して動かすための設計。段階1（<code>projects</code> テーブル・既存データ移行・プレビュー用ポート帯の公開）は実装済み。段階2以降は未実装で、実装状況は 13.8 にまとめる。</p>
+
+  <h3 id="s13-1"><span class="n">13.1</span>モデル</h3>
+  <p>これまでの「ワークスペース = ユーザー1人」を、「ワークスペース = ユーザー1人のコンテナ、プロジェクト = その中のアプリ」に読み替える。コンテナ・volume・メモリ上限はユーザーに1つで、プロジェクトを増やしても増えない。</p>
+  <ul>
+    <li><strong>プロジェクト</strong>は <code>/home/dev/projects/&lt;slug&gt;/</code> のディレクトリで、それぞれ独立した git リポジトリ。</li>
+    <li>OpenCode は1プロセス。セッションのルートディレクトリをプロジェクトごとに変える (<code>/api/session</code> の <code>location.directory</code>)。</li>
+    <li>技術スタックを変えるときは、既存プロジェクトのファイルを差し替えず、<strong>別のプロジェクトを作る</strong>。履歴と作業中のファイルを混ぜないため。</li>
+    <li>既存ユーザーの <code>/home/dev/workspace</code> は <code>default</code> プロジェクトとしてそのまま使い、新しいプロジェクトだけ <code>projects/</code> の下に置く (移行でパスを変えない)。</li>
+  </ul>
+
+  <h3 id="s13-2"><span class="n">13.2</span>ディレクトリ</h3>
+  <pre><code>/home/dev/
+  workspace/                  # default プロジェクト (既存ユーザー)
+    .devhub.json              # slug / template / ポート割当
+    AGENTS.md  .git/  …
+  projects/
+    blog/                     # 追加したプロジェクト
+      .devhub.json
+      AGENTS.md  .git/  …
+    api/
+  .config/opencode/           # OpenCode 設定 (全プロジェクト共通)
+  .local/share/opencode/      # セッション DB (全プロジェクト共通)</code></pre>
+  <p>プロジェクトのディレクトリ名 (slug) は <code>[a-z0-9][a-z0-9-]{0,30}[a-z0-9]</code>。ユーザーごとに一意。</p>
+
+  <h3 id="s13-3"><span class="n">13.3</span>ポート割当</h3>
+  <p>ユーザーの10ポート帯のうち、offset 0 を OpenCode、1〜9 をプレビュー用のプールにする。プロジェクトはプールから<strong>連続した小塊</strong>を受け取る。</p>
+  <pre><code>block      = WORKSPACE_PORT_BASE + (slot - 1) * WORKSPACE_SLOT_STRIDE   # 30000 + (slot-1)*10
+opencode   = block
+port_start = [block+1, block+9] の中で size 個連続した最初の空き
+size       = テンプレートのプレビューポート数 (offset の最大値、最低 1)
+host_port(k)      = port_start + (k - 1)   # k はテンプレートの offset (1..)
+container_port    = host_port</code></pre>
+  <p>コンテナ内ポートとホスト側ポートを同じ番号にする。エージェントが <code>curl 127.0.0.1:&lt;port&gt;</code> で確認する番号と、ユーザーが開く URL の番号が一致するため。</p>
+  <div class="tw">
+    <table>
+    <caption>slot 3 (30020-30029) の割当例</caption>
+    <thead><tr><th>プロジェクト</th><th>template</th><th>size</th><th>port_start</th><th>割当</th></tr></thead>
+    <tbody>
+      <tr><td><code>default</code></td><td>react-vite-fastapi</td><td class="num">2</td><td class="num">30021</td><td>30021 Web / 30022 API</td></tr>
+      <tr><td><code>blog</code></td><td>nextjs</td><td class="num">1</td><td class="num">30023</td><td>30023 Next.js</td></tr>
+      <tr><td><code>api</code></td><td>fastapi</td><td class="num">1</td><td class="num">30024</td><td>30024 API</td></tr>
+      <tr><td>(空き)</td><td>—</td><td class="num">—</td><td class="num">—</td><td>30025-30029</td></tr>
+    </tbody>
+    </table>
+  </div>
+  <figure>
+    <svg viewBox="0 0 960 300" role="img" aria-label="ポート帯の割当例">
+      <text class="t" x="24" y="26">slot 3 の帯 30020-30029</text>
+      <text class="s" x="24" y="46">offset 0 は OpenCode。プロジェクトは 1〜9 を連続した小塊で使う。</text>
+
+      <path d="M122 76 V66 H302 V76" fill="none" stroke="var(--rule-strong)" stroke-width="1.25"/>
+      <text class="s" x="212" y="56" text-anchor="middle">todo-app (2枠)</text>
+      <path d="M306 76 V66 H394 V76" fill="none" stroke="var(--rule-strong)" stroke-width="1.25"/>
+      <text class="s" x="350" y="56" text-anchor="middle">blog (1枠)</text>
+      <path d="M398 76 V66 H946 V76" fill="none" stroke="var(--rule-strong)" stroke-width="1.25"/>
+      <text class="s" x="672" y="56" text-anchor="middle">api (1枠) + 空き5枠</text>
+
+      <rect class="box portal" x="30" y="86" width="88" height="60"/>
+      <text class="t" x="74" y="112" text-anchor="middle">30020</text>
+      <text class="s" x="74" y="130" text-anchor="middle">OpenCode</text>
+
+      <rect class="box" x="122" y="86" width="88" height="60"/>
+      <text class="t" x="166" y="112" text-anchor="middle">30021</text>
+      <text class="s" x="166" y="130" text-anchor="middle">todo web</text>
+
+      <rect class="box" x="214" y="86" width="88" height="60"/>
+      <text class="t" x="258" y="112" text-anchor="middle">30022</text>
+      <text class="s" x="258" y="130" text-anchor="middle">todo API</text>
+
+      <rect class="box" x="306" y="86" width="88" height="60"/>
+      <text class="t" x="350" y="112" text-anchor="middle">30023</text>
+      <text class="s" x="350" y="130" text-anchor="middle">blog</text>
+
+      <rect class="box" x="398" y="86" width="88" height="60"/>
+      <text class="t" x="442" y="112" text-anchor="middle">30024</text>
+      <text class="s" x="442" y="130" text-anchor="middle">api</text>
+
+      <rect class="box hatch" x="490" y="86" width="88" height="60"/>
+      <text class="t" x="534" y="112" text-anchor="middle">30025</text>
+      <text class="s" x="534" y="130" text-anchor="middle">空き</text>
+      <rect class="box hatch" x="582" y="86" width="88" height="60"/>
+      <text class="t" x="626" y="112" text-anchor="middle">30026</text>
+      <text class="s" x="626" y="130" text-anchor="middle">空き</text>
+      <rect class="box hatch" x="674" y="86" width="88" height="60"/>
+      <text class="t" x="718" y="112" text-anchor="middle">30027</text>
+      <text class="s" x="718" y="130" text-anchor="middle">空き</text>
+      <rect class="box hatch" x="766" y="86" width="88" height="60"/>
+      <text class="t" x="810" y="112" text-anchor="middle">30028</text>
+      <text class="s" x="810" y="130" text-anchor="middle">空き</text>
+      <rect class="box hatch" x="858" y="86" width="88" height="60"/>
+      <text class="t" x="902" y="112" text-anchor="middle">30029</text>
+      <text class="s" x="902" y="130" text-anchor="middle">空き</text>
+
+      <rect class="box portal" x="30" y="176" width="14" height="14"/>
+      <text class="s" x="52" y="188">OpenCode</text>
+      <rect class="box" x="150" y="176" width="14" height="14"/>
+      <text class="s" x="172" y="188">使用中</text>
+      <rect class="box hatch" x="250" y="176" width="14" height="14"/>
+      <text class="s" x="272" y="188">空き</text>
+      <text class="s" x="24" y="222">コンテナ内ポート = ホスト側ポート。</text>
+      <text class="s" x="24" y="243">起動時に offset 1〜9 をまとめて publish する (起動後の追加はできない)。</text>
+      <text class="s" x="24" y="264">ポートが埋まったら、そのプロジェクトは作成できない (13.9)。</text>
+    </svg>
+    <figcaption>図 7 — 1ユーザーのポート帯を OpenCode とプレビューのプールに分ける。プロジェクトはプールから連続した小塊を受け取る。</figcaption>
+  </figure>
+  <p class="warn"><span class="k">公開は起動時のみ</span>Docker は起動中のコンテナにポートマッピングを追加できない。portal はコンテナ作成時に帯全体 (offset 1〜9) を publish する。プロジェクトを増やすときにマッピングの追加は不要。</p>
+
+  <h3 id="s13-4"><span class="n">13.4</span>ライフサイクル</h3>
+  <div class="tw">
+    <table>
+    <thead><tr><th>操作</th><th>対象</th><th>挙動</th></tr></thead>
+    <tbody>
+      <tr><td>作成</td><td>プロジェクト</td><td>プールから空き小塊を確保 → DB 行 → 初回起動で starter を展開。</td></tr>
+      <tr><td>起動・停止・再起動</td><td>コンテナ</td><td>同居する全プロジェクトの開発サーバーが一緒に動く / 止まる。</td></tr>
+      <tr><td>アーカイブ</td><td>プロジェクト</td><td>一覧から隠す (<code>archived_at</code>)。ファイルは残す。ポートは再割当の対象になる。</td></tr>
+      <tr><td>復元</td><td>プロジェクト</td><td><code>archived_at</code> を消す。元のポートが埋まっていれば新しい小塊を割り当てる。</td></tr>
+      <tr><td>削除</td><td>プロジェクト</td><td>ディレクトリを削除 (確認つき)。OpenCode のセッション履歴は残る。</td></tr>
+      <tr><td>スタック変更</td><td>—</td><td>行わない。別プロジェクトを作り、必要なら古いものをアーカイブする。</td></tr>
+    </tbody>
+    </table>
+  </div>
+
+  <h3 id="s13-5"><span class="n">13.5</span>ポートの伝達</h3>
+  <p>プロジェクト直下の <code>.devhub.json</code> が唯一の正。portal が作成時に書き、エージェントはこれを読む。</p>
+  <pre><code>{"slug": "blog", "template": "nextjs", "ports": {"Next.js": 30023}}</code></pre>
+  <p><code>devhub-port &lt;名前&gt;</code> はカレントディレクトリの <code>.devhub.json</code> からポートを1つ出力する。starter の Makefile / npm script はこれを使う。</p>
+  <pre><code>NEXT_PORT := $(shell devhub-port "Next.js")
+
+dev:
+	npx next dev -H 0.0.0.0 -p $(NEXT_PORT)</code></pre>
+  <p><code>AGENTS.md</code> の DevHub ブロックには、そのプロジェクトのポート表と「割り当てられたポートで待ち受ける。5173 や 3000 を勝手に使わない」という規則を書く。portal は各ポートを <code>127.0.0.1:&lt;port&gt;</code> にプローブして「公開中 / 停止」を表示する。</p>
+
+  <h3 id="s13-6"><span class="n">13.6</span>イメージとテンプレート</h3>
+  <p>1コンテナに複数スタックを同居させるため、イメージは全スターター入りの1枚 (<code>devhub/workspace:latest</code>) に統一する。</p>
+  <ul>
+    <li>ビルド時に <code>templates/*/starter</code> を <code>/opt/starters/&lt;id&gt;/</code> へ置き、依存 (pip / npm) もイメージ内に入れる。</li>
+    <li><code>template.json</code> の <code>image</code> は任意 (未指定なら共通イメージ)。<code>ports</code> は「名前と並び順」の定義に変わり、<code>container</code> の値は使わない (互換のため残す)。</li>
+    <li>既存の <code>devhub/&lt;template&gt;:latest</code> は互換のため残してよいが、portal は共通イメージを優先する。</li>
+  </ul>
+
+  <h3 id="s13-7"><span class="n">13.7</span>データベース</h3>
+  <p><code>workspaces</code> を <code>projects</code> に置き換える。<code>user_id</code> の UNIQUE を外し、1ユーザーに複数行を許す。</p>
+  <pre><code>CREATE TABLE projects (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id           INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  slug              TEXT    NOT NULL,
+  name              TEXT    NOT NULL,
+  template_id       TEXT    NOT NULL,
+  container_name    TEXT    NOT NULL UNIQUE,
+  network           TEXT    NOT NULL UNIQUE,
+  volume            TEXT    NOT NULL UNIQUE,
+  base_port         INTEGER NOT NULL,           -- ユーザー帯の先頭 (OpenCode)
+  port_start        INTEGER NOT NULL,           -- プレビュー小塊の先頭
+  port_count        INTEGER NOT NULL,           -- 小塊の長さ
+  opencode_password TEXT    NOT NULL,
+  status            TEXT    NOT NULL DEFAULT 'stopped',
+  last_active       TEXT,
+  archived_at       TEXT,
+  created_at        TEXT    NOT NULL,
+  UNIQUE(user_id, slug)
+);
+CREATE UNIQUE INDEX projects_active_port
+  ON projects(port_start) WHERE archived_at IS NULL;</code></pre>
+  <p>移行は <code>db.init()</code> の中で1回だけ行う。既存の <code>workspaces</code> 行を <code>slug='default'</code> のプロジェクトとしてコピーし、元のテーブルは <code>workspaces_v1</code> にリネームして残す (ロールバック用)。<code>PRAGMA user_version</code> を 2 にする。</p>
+
+  <h3 id="s13-8"><span class="n">13.8</span>段階導入</h3>
+  <div class="tw">
+    <table>
+    <thead><tr><th>段階</th><th>内容</th><th>状態</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>projects</code> テーブル・既存データ移行・ポート帯の publish</td><td>実装済み (この版)</td></tr>
+      <tr><td>2</td><td>共通イメージ・<code>projects/</code> ディレクトリ・starter 展開・<code>devhub-port</code>・AGENTS.md のポート表</td><td>未実装</td></tr>
+      <tr><td>3</td><td>ポータル UI (作成・アーカイブ・復元・削除)・許可テンプレート・プロジェクトごとのセッション</td><td>未実装</td></tr>
+    </tbody>
+    </table>
+  </div>
+  <p>段階1では既存の画面と URL は変わらない (default プロジェクトだけが存在する)。段階2で starter が割当ポートで待ち受けるようになり、段階3でユーザーがプロジェクトを増やせる。</p>
+
+  <h3 id="s13-9"><span class="n">13.9</span>制約</h3>
+  <ul>
+    <li>1ユーザーあたりプレビューは9枠。2枠のテンプレートなら最大4プロジェクト (1枠なら9)。</li>
+    <li>メモリは同居する全プロジェクトで <code>WORKSPACE_MEMORY</code> (既定 2560m) を共有する。1つのビルドが他に影響する。</li>
+    <li>停止・アイドル停止はコンテナ単位。1つのアプリだけを止める操作はない。</li>
+    <li>ポートを <code>--port</code> で受け取れないアプリは同居できない。</li>
+    <li><code>WORKSPACE_SLOT_STRIDE</code> を変えると全ユーザーのポート帯が変わる。移行時は注意。</li>
+    <li>段階1では <code>default</code> プロジェクトをアーカイブ・削除できない (画面と管理一覧が default を前提にしている)。段階3で解除する。</li>
   </ul>
 </section>
 

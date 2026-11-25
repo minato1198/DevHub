@@ -1,13 +1,25 @@
-"""SQLite persistence for users, workspaces and platform settings."""
+"""SQLite persistence for users, projects and platform settings."""
 
 from __future__ import annotations
 
+import re
 import secrets
 import sqlite3
 from datetime import datetime, timezone
 
 from . import auth
 from .config import settings as cfg
+
+# v1: one workspaces row per user (UNIQUE user_id).
+# v2: projects table, several rows per user, preview port block per project.
+SCHEMA_VERSION = 2
+
+SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+
+
+class PortRangeError(RuntimeError):
+    """The user's port block has no room left for another project."""
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -20,19 +32,27 @@ CREATE TABLE IF NOT EXISTS users (
     template_id   TEXT NOT NULL,
     created_at    TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS workspaces (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id        INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-    template_id    TEXT NOT NULL,
-    container_name TEXT NOT NULL UNIQUE,
-    network        TEXT NOT NULL UNIQUE,
-    volume         TEXT NOT NULL UNIQUE,
-    base_port      INTEGER NOT NULL UNIQUE,
-    opencode_password TEXT NOT NULL,
-    status         TEXT NOT NULL DEFAULT 'stopped',
-    last_active    TEXT,
-    created_at     TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS projects (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id           INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slug              TEXT    NOT NULL,
+    name              TEXT    NOT NULL,
+    template_id       TEXT    NOT NULL,
+    container_name    TEXT    NOT NULL UNIQUE,
+    network           TEXT    NOT NULL UNIQUE,
+    volume            TEXT    NOT NULL UNIQUE,
+    base_port         INTEGER NOT NULL,          -- start of the user's block (OpenCode)
+    port_start        INTEGER NOT NULL,          -- first preview port of this project
+    port_count        INTEGER NOT NULL,          -- how many preview ports it owns
+    opencode_password TEXT    NOT NULL,
+    status            TEXT    NOT NULL DEFAULT 'stopped',
+    last_active       TEXT,
+    archived_at       TEXT,
+    created_at        TEXT    NOT NULL,
+    UNIQUE(user_id, slug)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS projects_active_port
+    ON projects(port_start) WHERE archived_at IS NULL;
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -79,6 +99,53 @@ def connect() -> sqlite3.Connection:
 def init() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Move a v1 database (one workspaces row per user) to projects.
+
+    The old table is renamed instead of dropped so a failed rollout can be
+    rolled back by hand. The migration is idempotent: it runs only while a
+    `workspaces` table exists.
+    """
+    if _table_exists(conn, "workspaces"):
+        rows = conn.execute(
+            """SELECT w.*, u.username FROM workspaces w
+               JOIN users u ON u.id = w.user_id"""
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """INSERT INTO projects
+                     (user_id, slug, name, template_id, container_name, network,
+                      volume, base_port, port_start, port_count,
+                      opencode_password, status, last_active, created_at)
+                   VALUES (?, 'default', ?, ?, ?, ?, ?, ?, ?, 2, ?, ?, ?, ?)
+                   ON CONFLICT(user_id, slug) DO NOTHING""",
+                (
+                    row["user_id"],
+                    row["username"],
+                    row["template_id"],
+                    row["container_name"],
+                    row["network"],
+                    row["volume"],
+                    row["base_port"],
+                    row["base_port"] + 1,
+                    row["opencode_password"],
+                    row["status"],
+                    row["last_active"],
+                    row["created_at"],
+                ),
+            )
+        conn.execute("ALTER TABLE workspaces RENAME TO workspaces_v1")
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def bootstrap() -> str | None:
@@ -108,7 +175,15 @@ def bootstrap() -> str | None:
                 ),
             )
             user_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
-            _insert_workspace(conn, user_id, cfg.ADMIN_USERNAME, "react-vite-fastapi", 1)
+            _insert_project(
+                conn,
+                int(user_id),
+                cfg.ADMIN_USERNAME,
+                "react-vite-fastapi",
+                1,
+                name=cfg.ADMIN_DISPLAY_NAME,
+                port_count=2,
+            )
             _audit(conn, "system", "bootstrap_admin", cfg.ADMIN_USERNAME)
     return generated
 
@@ -129,8 +204,13 @@ def get_user_by_name(username: str) -> sqlite3.Row | None:
 def list_users() -> list[sqlite3.Row]:
     with connect() as conn:
         return conn.execute(
-            """SELECT u.*, w.status AS workspace_status, w.base_port
-               FROM users u LEFT JOIN workspaces w ON w.user_id = u.id
+            """SELECT u.*, p.status AS workspace_status, p.base_port, p.slug AS project_slug
+               FROM users u
+               LEFT JOIN projects p ON p.id = (
+                   SELECT id FROM projects
+                   WHERE user_id = u.id AND archived_at IS NULL
+                   ORDER BY port_start LIMIT 1
+               )
                ORDER BY u.slot"""
         ).fetchall()
 
@@ -147,6 +227,7 @@ def create_user(
     password: str,
     is_admin: bool,
     template_id: str,
+    port_count: int = 2,
 ) -> int:
     with connect() as conn:
         slot = conn.execute("SELECT COALESCE(MAX(slot), 0) + 1 AS slot FROM users").fetchone()["slot"]
@@ -164,7 +245,15 @@ def create_user(
             ),
         )
         user_id = int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
-        _insert_workspace(conn, user_id, username, template_id, int(slot))
+        _insert_project(
+            conn,
+            user_id,
+            username,
+            template_id,
+            int(slot),
+            name=display_name or username,
+            port_count=port_count,
+        )
         _audit(conn, "admin", "create_user", username)
         return user_id
 
@@ -187,63 +276,237 @@ def delete_user(user_id: int) -> None:
 
 
 def set_user_template(user_id: int, template_id: str) -> None:
+    """Change the stack of the user's default project only.
+
+    Additional projects keep their own template; changing stacks is done by
+    creating a project (spec 13.4), so only the single-project legacy UI path
+    is served here.
+    """
     with connect() as conn:
         conn.execute("UPDATE users SET template_id = ? WHERE id = ?", (template_id, user_id))
-        conn.execute("UPDATE workspaces SET template_id = ? WHERE user_id = ?", (template_id, user_id))
+        conn.execute(
+            """UPDATE projects SET template_id = ?
+               WHERE id = (
+                   SELECT id FROM projects
+                   WHERE user_id = ? AND archived_at IS NULL
+                   ORDER BY port_start LIMIT 1
+               )""",
+            (template_id, user_id),
+        )
         _audit(conn, "admin", "set_template", f"{user_id}:{template_id}")
 
 
-# ----------------------------------------------------------------------- workspaces
+# ------------------------------------------------------------------------ projects
 
 
-def _insert_workspace(conn: sqlite3.Connection, user_id: int, username: str, template_id: str, slot: int) -> None:
-    base_port = cfg.WORKSPACE_PORT_BASE + (slot - 1) * cfg.WORKSPACE_SLOT_STRIDE
+def _block_start(slot: int) -> int:
+    return cfg.WORKSPACE_PORT_BASE + (slot - 1) * cfg.WORKSPACE_SLOT_STRIDE
+
+
+def _active_ranges(conn: sqlite3.Connection, user_id: int) -> list[tuple[int, int]]:
+    return [
+        (int(item["port_start"]), int(item["port_start"]) + int(item["port_count"]) - 1)
+        for item in conn.execute(
+            """SELECT port_start, port_count FROM projects
+               WHERE user_id = ? AND archived_at IS NULL""",
+            (user_id,),
+        )
+    ]
+
+
+def _range_is_free(used: list[tuple[int, int]], start: int, size: int) -> bool:
+    end = start + size - 1
+    return all(end < low or start > high for low, high in used)
+
+
+def allocate_port_start(conn: sqlite3.Connection, user_id: int, size: int) -> int:
+    """Find the first free run of `size` preview ports in the user's block."""
+    row = conn.execute("SELECT slot FROM users WHERE id = ?", (user_id,)).fetchone()
+    if row is None:
+        raise PortRangeError(f"unknown user: {user_id}")
+    stride = cfg.WORKSPACE_SLOT_STRIDE
+    if size < 1 or size > stride - 1:
+        raise PortRangeError(f"project needs {size} preview ports; the block holds {stride - 1}")
+    block = _block_start(int(row["slot"]))
+    used = _active_ranges(conn, user_id)
+    for start in range(block + 1, block + stride - size + 1):
+        if _range_is_free(used, start, size):
+            return start
+    raise PortRangeError(
+        f"no room for {size} preview port(s) in {block + 1}-{block + stride - 1}"
+    )
+
+
+def _insert_project(
+    conn: sqlite3.Connection,
+    user_id: int,
+    username: str,
+    template_id: str,
+    slot: int,
+    *,
+    slug: str = "default",
+    name: str | None = None,
+    port_count: int = 2,
+) -> int:
+    base_port = _block_start(slot)
+    port_start = allocate_port_start(conn, user_id, port_count)
+    # The default project keeps the v1 names so existing containers and
+    # volumes are adopted as-is after the migration.
+    suffix = "" if slug == "default" else f"-{slug}"
     conn.execute(
-        """INSERT INTO workspaces
-             (user_id, template_id, container_name, network, volume, base_port, opencode_password, status, created_at)
-           VALUES(?, ?, ?, ?, ?, ?, ?, 'stopped', ?)""",
+        """INSERT INTO projects
+             (user_id, slug, name, template_id, container_name, network, volume,
+              base_port, port_start, port_count, opencode_password, status, created_at)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?)""",
         (
             user_id,
+            slug,
+            name or slug,
             template_id,
-            f"devhub-ws-{username}",
-            f"devhub-net-{username}",
-            f"devhub-home-{username}",
+            f"devhub-ws-{username}{suffix}",
+            f"devhub-net-{username}{suffix}",
+            f"devhub-home-{username}{suffix}",
             base_port,
+            port_start,
+            port_count,
             secrets.token_urlsafe(24),
             now_iso(),
         ),
     )
+    return int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
 
 
-def get_workspace(user_id: int) -> sqlite3.Row | None:
+def valid_slug(slug: str) -> bool:
+    return bool(SLUG_RE.match(slug))
+
+
+def create_project(
+    user_id: int,
+    slug: str,
+    name: str,
+    template_id: str,
+    port_count: int = 2,
+) -> int:
+    if not valid_slug(slug):
+        raise ValueError("invalid project slug")
     with connect() as conn:
-        return conn.execute("SELECT * FROM workspaces WHERE user_id = ?", (user_id,)).fetchone()
+        user = conn.execute("SELECT username, slot FROM users WHERE id = ?", (user_id,)).fetchone()
+        if user is None:
+            raise ValueError("unknown user")
+        project_id = _insert_project(
+            conn,
+            user_id,
+            user["username"],
+            template_id,
+            int(user["slot"]),
+            slug=slug,
+            name=name.strip() or slug,
+            port_count=port_count,
+        )
+        _audit(conn, "portal", "create_project", f"{user_id}:{slug}")
+        return project_id
 
 
-def get_workspace_by_name(container_name: str) -> sqlite3.Row | None:
+def get_project(project_id: int) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+
+
+def get_project_by_container(container_name: str) -> sqlite3.Row | None:
     with connect() as conn:
         return conn.execute(
-            "SELECT * FROM workspaces WHERE container_name = ?", (container_name,)
+            "SELECT * FROM projects WHERE container_name = ?", (container_name,)
         ).fetchone()
 
 
-def list_workspaces() -> list[sqlite3.Row]:
+def get_default_project(user_id: int) -> sqlite3.Row | None:
     with connect() as conn:
         return conn.execute(
-            """SELECT w.*, u.username, u.display_name
-               FROM workspaces w JOIN users u ON u.id = w.user_id
-               ORDER BY w.base_port"""
+            """SELECT * FROM projects
+               WHERE user_id = ? AND archived_at IS NULL
+               ORDER BY port_start LIMIT 1""",
+            (user_id,),
+        ).fetchone()
+
+
+def list_projects(user_id: int | None = None, include_archived: bool = False) -> list[sqlite3.Row]:
+    where = []
+    params: list = []
+    if user_id is not None:
+        where.append("p.user_id = ?")
+        params.append(user_id)
+    if not include_archived:
+        where.append("p.archived_at IS NULL")
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    with connect() as conn:
+        return conn.execute(
+            f"""SELECT p.*, u.username, u.display_name
+                FROM projects p JOIN users u ON u.id = p.user_id
+                {clause}
+                ORDER BY p.base_port, p.port_start""",
+            params,
         ).fetchall()
 
 
-def set_workspace_status(user_id: int, status: str) -> None:
+def set_project_status(project_id: int, status: str) -> None:
     with connect() as conn:
-        conn.execute("UPDATE workspaces SET status = ? WHERE user_id = ?", (status, user_id))
+        conn.execute("UPDATE projects SET status = ? WHERE id = ?", (status, project_id))
 
 
-def touch_workspace(user_id: int) -> None:
+def touch_project(project_id: int) -> None:
     with connect() as conn:
-        conn.execute("UPDATE workspaces SET last_active = ? WHERE user_id = ?", (now_iso(), user_id))
+        conn.execute(
+            "UPDATE projects SET last_active = ? WHERE id = ?", (now_iso(), project_id)
+        )
+
+
+def archive_project(project_id: int) -> None:
+    with connect() as conn:
+        project = conn.execute("SELECT slug FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise ValueError("unknown project")
+        if project["slug"] == "default":
+            # Stage 3 (per-project UI) can relax this; today the dashboard and
+            # the admin list resolve a user through the default project.
+            raise ValueError("the default project cannot be archived")
+        conn.execute(
+            "UPDATE projects SET archived_at = ?, status = 'stopped' WHERE id = ?",
+            (now_iso(), project_id),
+        )
+        _audit(conn, "portal", "archive_project", str(project_id))
+
+
+def restore_project(project_id: int) -> int:
+    """Un-archive a project, keeping its ports when they are still free."""
+    with connect() as conn:
+        project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise ValueError("unknown project")
+        if project["archived_at"] is None:
+            return int(project["port_start"])
+        user_id = int(project["user_id"])
+        size = int(project["port_count"])
+        port_start = int(project["port_start"])
+        # The row is still archived here, so it is not in the active ranges.
+        if not _range_is_free(_active_ranges(conn, user_id), port_start, size):
+            port_start = allocate_port_start(conn, user_id, size)
+        conn.execute(
+            "UPDATE projects SET archived_at = NULL, port_start = ? WHERE id = ?",
+            (port_start, project_id),
+        )
+        _audit(conn, "portal", "restore_project", str(project_id))
+        return port_start
+
+
+def delete_project_row(project_id: int) -> None:
+    with connect() as conn:
+        project = conn.execute("SELECT slug FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise ValueError("unknown project")
+        if project["slug"] == "default":
+            raise ValueError("the default project cannot be deleted")
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        _audit(conn, "portal", "delete_project", str(project_id))
 
 
 # ------------------------------------------------------------------------- settings

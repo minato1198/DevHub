@@ -133,12 +133,28 @@ class DockerManager:
         merged.update({k: v for k, v in env.items() if k.startswith("LLM_")})
         return merged
 
-    def _config_fingerprint(self, ws, template: dict, env: dict) -> str:
-        """Hash everything that decides the container spec, image IDs included."""
+    def _published_ports(self, ws, template: dict) -> dict[str, int]:
+        """Container port -> host port for this workspace.
+
+        Template ports keep their offset layout; the rest of the user's preview
+        block is published with the same number on both sides, so a new project
+        can listen on its own port without recreating the container (spec 13.3).
+        """
         ports = {
             f"{port['container']}/tcp": ws["base_port"] + port["offset"]
             for port in template["ports"]
         }
+        used_offsets = {port["offset"] for port in template["ports"]}
+        for offset in range(1, self.cfg.WORKSPACE_SLOT_STRIDE):
+            if offset in used_offsets:
+                continue
+            host_port = ws["base_port"] + offset
+            ports[f"{host_port}/tcp"] = host_port
+        return ports
+
+    def _config_fingerprint(self, ws, template: dict, env: dict) -> str:
+        """Hash everything that decides the container spec, image IDs included."""
+        ports = self._published_ports(ws, template)
         sidecars = [
             {
                 "name": spec.get("name"),
@@ -200,9 +216,7 @@ class DockerManager:
                 container.start()
             return
 
-        ports = {}
-        for port in template["ports"]:
-            ports[f"{port['container']}/tcp"] = ws["base_port"] + port["offset"]
+        ports = self._published_ports(ws, template)
         self.client.containers.run(
             image,
             name=ws["container_name"],

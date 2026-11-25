@@ -74,3 +74,9 @@ def host_ports(template: dict, base_port: int) -> list[dict]:
         item["host"] = base_port + int(port["offset"])
         result.append(item)
     return result
+
+
+def preview_span(template: dict) -> int:
+    """How many preview ports a project of this template needs (offset 1..N)."""
+    offsets = [int(port["offset"]) for port in template.get("ports", []) if int(port["offset"]) > 0]
+    return max(offsets, default=1)

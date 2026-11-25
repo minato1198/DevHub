@@ -28,7 +28,7 @@ from .docker_manager import (
     DockerManager,
     WorkspaceError,
 )
-from .templates_repo import host_ports, load_templates
+from .templates_repo import host_ports, load_templates, preview_span
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("devhub.portal")
@@ -150,6 +150,7 @@ def server_side_pairing_allowed(host: str, declared: bool) -> bool:
 
 
 def workspace_context(request: Request, user, workspace):
+    """Render context for one project. `workspace` is a projects row."""
     template = request.app.state.templates_map.get(workspace["template_id"], {})
     ports = host_ports(template, workspace["base_port"])
     host = public_host(request)
@@ -196,7 +197,7 @@ def capacity_block(request: Request, workspace, settings: dict) -> str | None:
     if workspace["container_name"] in running or len(running) < limit:
         return None
     lines = []
-    for other in db.list_workspaces():
+    for other in db.list_projects():
         if other["container_name"] not in running:
             continue
         minutes = _minutes_since(other["last_active"] or other["created_at"])
@@ -279,13 +280,13 @@ def logout(request: Request, csrf: str = Form("")):
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request):
     user = require_user(request)
-    workspace = db.get_workspace(user["id"])
+    workspace = db.get_default_project(user["id"])
     if not workspace:
         raise HTTPException(status_code=500, detail="workspace record missing")
     live = manager(request).status(workspace)
     if live in {"running", "exited", "created", "paused", "dead"} and live != workspace["status"]:
-        db.set_workspace_status(user["id"], live)
-        workspace = db.get_workspace(user["id"])
+        db.set_project_status(workspace["id"], live)
+        workspace = db.get_default_project(user["id"])
     context = workspace_context(request, user, workspace)
     context["live_status"] = live
     context["ready"] = live == "running" and manager(request).is_ready(workspace)
@@ -297,12 +298,12 @@ def dashboard(request: Request):
 @app.get("/workspace/status")
 def workspace_status(request: Request):
     user = require_user(request)
-    workspace = db.get_workspace(user["id"])
+    workspace = db.get_default_project(user["id"])
     if not workspace:
         raise HTTPException(status_code=404)
     live = manager(request).status(workspace)
     if live in {"running", "exited", "created", "paused", "dead"}:
-        db.set_workspace_status(user["id"], live)
+        db.set_project_status(workspace["id"], live)
     ready = live == "running" and manager(request).is_ready(workspace)
     context = workspace_context(request, user, workspace)
     return JSONResponse(
@@ -319,7 +320,7 @@ def workspace_status(request: Request):
 def workspace_start(request: Request, csrf: str = Form("")):
     check_csrf(request, csrf)
     user = require_user(request)
-    workspace = db.get_workspace(user["id"])
+    workspace = db.get_default_project(user["id"])
     settings = db.get_settings()
     blocked = capacity_block(request, workspace, settings)
     if blocked:
@@ -335,7 +336,7 @@ def workspace_start(request: Request, csrf: str = Form("")):
         manager(request).start(workspace, settings, public_host(request, settings))
     except Exception as exc:  # docker errors are surfaced to the user
         log.exception("start failed for %s", workspace["container_name"])
-        db.set_workspace_status(user["id"], "error")
+        db.set_project_status(workspace["id"], "error")
         return render(
             request,
             "error.html",
@@ -343,8 +344,8 @@ def workspace_start(request: Request, csrf: str = Form("")):
             detail=str(exc)[:800],
             back="/",
         )
-    db.set_workspace_status(user["id"], "running")
-    db.touch_workspace(user["id"])
+    db.set_project_status(workspace["id"], "running")
+    db.touch_project(workspace["id"])
     manager(request).reset_idle(workspace)
     db.audit(user["username"], "workspace_start")
     return RedirectResponse("/workspace/starting", status_code=303)
@@ -354,9 +355,9 @@ def workspace_start(request: Request, csrf: str = Form("")):
 def workspace_stop(request: Request, csrf: str = Form("")):
     check_csrf(request, csrf)
     user = require_user(request)
-    workspace = db.get_workspace(user["id"])
+    workspace = db.get_default_project(user["id"])
     manager(request).stop(workspace)
-    db.set_workspace_status(user["id"], "stopped")
+    db.set_project_status(workspace["id"], "stopped")
     db.audit(user["username"], "workspace_stop")
     return RedirectResponse("/", status_code=303)
 
@@ -365,7 +366,7 @@ def workspace_stop(request: Request, csrf: str = Form("")):
 def workspace_restart(request: Request, csrf: str = Form("")):
     check_csrf(request, csrf)
     user = require_user(request)
-    workspace = db.get_workspace(user["id"])
+    workspace = db.get_default_project(user["id"])
     settings = db.get_settings()
     blocked = capacity_block(request, workspace, settings)
     if blocked:
@@ -382,8 +383,8 @@ def workspace_restart(request: Request, csrf: str = Form("")):
     except Exception as exc:
         log.exception("restart failed")
         return render(request, "error.html", title="再起動に失敗しました", detail=str(exc)[:800], back="/")
-    db.set_workspace_status(user["id"], "running")
-    db.touch_workspace(user["id"])
+    db.set_project_status(workspace["id"], "running")
+    db.touch_project(workspace["id"])
     manager(request).reset_idle(workspace)
     return RedirectResponse("/workspace/starting", status_code=303)
 
@@ -391,7 +392,7 @@ def workspace_restart(request: Request, csrf: str = Form("")):
 @app.get("/workspace/starting", response_class=HTMLResponse)
 def workspace_starting(request: Request):
     user = require_user(request)
-    workspace = db.get_workspace(user["id"])
+    workspace = db.get_default_project(user["id"])
     context = workspace_context(request, user, workspace)
     return render(request, "starting.html", **context)
 
@@ -399,10 +400,10 @@ def workspace_starting(request: Request):
 @app.get("/workspace/pair")
 def workspace_pair(request: Request):
     user = require_user(request)
-    workspace = db.get_workspace(user["id"])
+    workspace = db.get_default_project(user["id"])
     live = manager(request).status(workspace)
     if live != "running":
-        db.set_workspace_status(user["id"], live)
+        db.set_project_status(workspace["id"], live)
         return RedirectResponse("/workspace/starting", status_code=303)
     if not manager(request).wait_ready(workspace, timeout=15):
         return RedirectResponse("/workspace/starting", status_code=303)
@@ -426,7 +427,7 @@ def workspace_pair(request: Request):
         except WorkspaceError as exc:
             log.warning("workspace session cookie failed for %s: %s", user["username"], exc)
 
-    db.touch_workspace(user["id"])
+    db.touch_project(workspace["id"])
     db.audit(user["username"], "workspace_pair")
 
     if cookie:
@@ -517,9 +518,18 @@ def admin_create_user(
     if template_id not in request.app.state.templates_map:
         raise HTTPException(status_code=400, detail="unknown template")
     try:
-        db.create_user(username, display_name.strip(), password, bool(is_admin), template_id)
+        db.create_user(
+            username,
+            display_name.strip(),
+            password,
+            bool(is_admin),
+            template_id,
+            port_count=preview_span(request.app.state.templates_map[template_id]),
+        )
     except sqlite3.IntegrityError:
         return render(request, "error.html", title="作成できません", detail=f"{username} は既に存在します。", back="/admin/users")
+    except db.PortRangeError as exc:
+        return render(request, "error.html", title="ポートを確保できません", detail=str(exc), back="/admin/users")
     return RedirectResponse(f"/admin/users?msg={username} を作成しました", status_code=303)
 
 
@@ -549,11 +559,12 @@ def admin_set_template(
     require_admin(request)
     if template_id not in request.app.state.templates_map:
         raise HTTPException(status_code=400, detail="unknown template")
-    workspace = db.get_workspace(user_id)
+    workspace = db.get_default_project(user_id)
     if workspace:
         manager(request).destroy_stack(workspace, keep_volume=True)
     db.set_user_template(user_id, template_id)
-    db.set_workspace_status(user_id, "stopped")
+    if workspace:
+        db.set_project_status(workspace["id"], "stopped")
     return RedirectResponse(
         "/admin/users?msg=テンプレートを変更しました。次回起動時に再作成されます",
         status_code=303,
@@ -564,7 +575,7 @@ def admin_set_template(
 def admin_start(request: Request, user_id: int, csrf: str = Form("")):
     check_csrf(request, csrf)
     admin = require_admin(request)
-    workspace = db.get_workspace(user_id)
+    workspace = db.get_default_project(user_id)
     if not workspace:
         raise HTTPException(status_code=404)
     settings = db.get_settings()
@@ -583,8 +594,8 @@ def admin_start(request: Request, user_id: int, csrf: str = Form("")):
     except Exception as exc:
         log.exception("admin start failed")
         return render(request, "error.html", title="起動に失敗しました", detail=str(exc)[:800], back="/admin/users")
-    db.set_workspace_status(user_id, "running")
-    db.touch_workspace(user_id)
+    db.set_project_status(workspace["id"], "running")
+    db.touch_project(workspace["id"])
     db.audit(admin["username"], "admin_workspace_start", str(user_id))
     return RedirectResponse("/admin/users", status_code=303)
 
@@ -593,11 +604,11 @@ def admin_start(request: Request, user_id: int, csrf: str = Form("")):
 def admin_stop(request: Request, user_id: int, csrf: str = Form("")):
     check_csrf(request, csrf)
     admin = require_admin(request)
-    workspace = db.get_workspace(user_id)
+    workspace = db.get_default_project(user_id)
     if not workspace:
         raise HTTPException(status_code=404)
     manager(request).stop(workspace)
-    db.set_workspace_status(user_id, "stopped")
+    db.set_project_status(workspace["id"], "stopped")
     db.audit(admin["username"], "admin_workspace_stop", str(user_id))
     return RedirectResponse("/admin/users", status_code=303)
 
@@ -614,7 +625,7 @@ def admin_delete_user(
     if admin["id"] == user_id:
         return render(request, "error.html", title="削除できません", detail="自分自身は削除できません。", back="/admin/users")
     user = db.get_user(user_id)
-    workspace = db.get_workspace(user_id)
+    workspace = db.get_default_project(user_id)
     if workspace:
         manager(request).destroy_stack(workspace, keep_volume=not bool(delete_data))
     db.delete_user(user_id)
@@ -689,7 +700,7 @@ def admin_save_settings(
         settings = db.get_settings()
         host = public_host_info(request, settings)[0]
         failures = []
-        for workspace in db.list_workspaces():
+        for workspace in db.list_projects():
             if manager(request).status(workspace) == "running":
                 try:
                     manager(request).restart(workspace, settings, host)
@@ -735,7 +746,7 @@ def _idle_pass(app: FastAPI) -> None:
         return
     docker_manager: DockerManager = app.state.manager
     now = datetime.now(timezone.utc)
-    for workspace in db.list_workspaces():
+    for workspace in db.list_projects():
         if docker_manager.status(workspace) != "running":
             continue
         try:
@@ -755,7 +766,7 @@ def _idle_pass(app: FastAPI) -> None:
         log.info("stopping idle workspace %s", workspace["container_name"])
         try:
             docker_manager.stop(workspace)
-            db.set_workspace_status(workspace["user_id"], "stopped")
+            db.set_project_status(workspace["id"], "stopped")
             db.audit("system", "idle_stop", workspace["container_name"])
         except Exception:
             log.exception("failed to stop idle workspace")
