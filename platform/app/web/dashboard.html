@@ -5,7 +5,7 @@
 <div class="page-head">
   <div>
     <h1>ようこそ、{{ user.display_name or user.username }} さん</h1>
-    <p class="muted">テンプレート <strong>{{ template.name if template else workspace.template_id }}</strong> のワークスペース</p>
+    <p class="muted">{{ projects | rejectattr('project.archived_at') | list | length }}個のプロジェクトが1つのコンテナ <code>{{ workspace.container_name }}</code> で動きます</p>
   </div>
   <span class="badge {{ 'ok' if ready else ('warn' if live_status == 'running' else 'off') }}">
     {{ '利用可能' if ready else labels.get(live_status, live_status) }}
@@ -14,8 +14,8 @@
 
 <div class="grid">
   <section class="card">
-    <h2>OpenCode</h2>
-    <p class="muted">ブラウザで開くと自動的にログインし、<code>/home/dev/workspace</code> の新しいセッションへ引き継ぎます。リンクは1回限り・5分有効です。</p>
+    <h2>コンテナ</h2>
+    <p class="muted">OpenCode はコンテナ内で1つだけ動きます。プロジェクトごとに開くと、そのプロジェクトのディレクトリをルートにしたセッションへ引き継ぎます。</p>
     <div class="actions">
       {% if ready %}
         <a class="button primary" href="/workspace/pair" target="_blank" rel="noopener">OpenCode を開く</a>
@@ -39,7 +39,7 @@
       {% endif %}
     </div>
     <dl class="meta">
-      <dt>URL</dt><dd>{{ opencode_url }}</dd>
+      <dt>OpenCode URL</dt><dd>{{ opencode_url }}</dd>
       <dt>コンテナ</dt><dd><code>{{ workspace.container_name }}</code></dd>
       <dt>ホーム volume</dt><dd><code>{{ workspace.volume }}</code> → <code>/home/dev</code></dd>
       <dt>ポート範囲</dt><dd>{{ workspace.base_port }} 〜 {{ workspace.base_port + 9 }}</dd>
@@ -50,22 +50,91 @@
   </section>
 
   <section class="card">
-    <h2>プレビュー</h2>
-    {% if previews %}
-    <p class="muted">コンテナ内で開発サーバーを起動すると、次のURLで確認できます。</p>
-    <ul class="urls">
-      {% for port in previews %}
-      <li>
-        <span class="port-name">{{ port.name }}</span>
-        <a href="{{ port.url }}" target="_blank" rel="noopener">{{ port.url }}</a>
-        <span class="muted small">container :{{ port.container }}</span>
-      </li>
-      {% endfor %}
-    </ul>
-    {% else %}
-    <p class="muted">このテンプレートには公開ポートがありません。</p>
-    {% endif %}
+    <h2>プロジェクトを追加</h2>
+    <p class="muted">同じコンテナ内に別のアプリを作成します。ディレクトリ・ポート・gitリポジトリはプロジェクトごとに分離され、OpenCodeのセッションも分離されます。</p>
+    <form method="post" action="/projects">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <div class="form-grid">
+        <label>名前
+          <input name="name" placeholder="例: 家計簿アプリ" required>
+        </label>
+        <label>スラッグ(ディレクトリ名)
+          <input name="slug" placeholder="例: kakeibo" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" required>
+        </label>
+        <label class="span-2">テンプレート
+          <select name="template_id">
+            {% for tid, tpl in templates_map.items() %}
+            <option value="{{ tid }}">{{ tpl.name }} — {{ tpl.description }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">プロジェクト作成</button>
+      </div>
+    </form>
   </section>
+
+  {% for card in projects %}
+  <section class="card">
+    <h2>
+      {{ card.project.name }}
+      {% if card.project.archived_at %}<span class="badge off">アーカイブ済み</span>
+      {% elif card.project.slug == 'default' %}<span class="tag">デフォルト</span>{% endif %}
+    </h2>
+    <p class="muted small">{{ card.template.name }} — {{ card.template.description }}</p>
+    <dl class="meta">
+      <dt>ディレクトリ</dt><dd><code>{{ card.directory }}</code></dd>
+      <dt>プレビューポート</dt>
+      <dd>
+        {% if card.previews %}
+        <ul class="urls">
+          {% for p in card.previews %}
+          <li>
+            <span class="port-name">{{ p.name }} :{{ p.port }}</span>
+            <a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.url }}</a>
+            {% if p.total %}
+            <span class="badge {{ 'ok' if p.live else 'off' }}">{{ '公開中' if p.live else '待受なし' }}</span>
+            <span class="muted small">24h稼働 {{ p.usage }}%{% if p.seen_min is not none %} · 最終観測 {{ p.seen_min }}分前{% endif %}</span>
+            {% else %}
+            <span class="badge off">未観測</span>
+            {% endif %}
+          </li>
+          {% if p.title %}
+          <li><span class="port-name">検出されたアプリ</span><span class="tag">{{ p.title }}</span></li>
+          {% endif %}
+          {% endfor %}
+        </ul>
+        {% else %}
+        このテンプレートには公開ポートがありません
+        {% endif %}
+      </dd>
+    </dl>
+    <div class="actions">
+      {% if not card.project.archived_at and live_status == 'running' %}
+      <a class="button ghost" href="/projects/{{ card.project.id }}/open" target="_blank" rel="noopener">このプロジェクトのOpenCode</a>
+      {% endif %}
+      {% if card.project.slug != 'default' %}
+        {% if card.project.archived_at %}
+        <form method="post" action="/projects/{{ card.project.id }}/restore" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="ghost small-btn">復元</button>
+        </form>
+        {% else %}
+        <form method="post" action="/projects/{{ card.project.id }}/archive" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="ghost small-btn">アーカイブ</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/projects/{{ card.project.id }}/delete" class="inline"
+              onsubmit="return confirm('プロジェクト {{ card.project.slug }} とそのディレクトリを削除しますか?');">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="ghost danger small-btn">削除</button>
+        </form>
+      {% endif %}
+    </div>
+  </section>
+  {% endfor %}
 
   <section class="card">
     <h2>モデル</h2>
@@ -82,8 +151,8 @@
     <h2>使い方</h2>
     <ol class="steps">
       <li>「起動して開く」を押すと OpenCode は別タブで開き、このタブはダッシュボードに残ります。</li>
-      <li>チャットからファイル編集・ターミナル実行・テスト実行を依頼します。</li>
-      <li>開発サーバーは <code>make api</code> / <code>make web</code> などで起動します。</li>
+      <li>プロジェクトごとの「このプロジェクトのOpenCode」で、そのアプリ専用のセッションが開きます。</li>
+      <li>開発サーバーは <code>make api</code> / <code>make web</code> などで起動します(ポートは自動割り当て)。</li>
       <li>プレビューURLで画面を確認します。データは <code>/home/dev</code> に残ります。</li>
       <li>{{ settings.idle_minutes }}分間アイドル状態が続くと自動停止します。</li>
     </ol>

@@ -1,10 +1,10 @@
 .PHONY: api web dev install
 
 api:
-	cd backend && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+	cd backend && uvicorn app.main:app --host 0.0.0.0 --port $$(devhub-port API) --reload
 
 web:
-	cd frontend && npm run dev -- --host 0.0.0.0 --port 5173
+	cd frontend && npm run dev -- --host 0.0.0.0 --port $$(devhub-port Web)
 
 install:
 	cd frontend && npm install

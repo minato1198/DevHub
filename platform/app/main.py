@@ -166,6 +166,49 @@ def workspace_context(request: Request, user, workspace):
     }
 
 
+def project_cards(request: Request, user) -> list[dict]:
+    """One dashboard card per project, with preview probe state (spec 13.7).
+
+    `usage` is the share of the last 24h of probes that found the port
+    answering; `title` is the page title the portal last saw there.
+    """
+    docker_manager = manager(request)
+    host = public_host(request)
+    cards = []
+    for project in db.list_projects(user["id"], include_archived=True):
+        template = request.app.state.templates_map.get(project["template_id"], {})
+        stats = db.probe_stats(int(project["id"]))
+        previews = []
+        for port in docker_manager.preview_ports(project):
+            entry = stats.get(port["port"], {})
+            total = int(entry.get("total", 0))
+            up = int(entry.get("up", 0))
+            last_ok = entry.get("last_ok_at")
+            previews.append(
+                {
+                    "name": port["name"],
+                    "port": port["port"],
+                    "url": f"http://{host}:{port['port']}",
+                    "total": total,
+                    "up": up,
+                    "usage": round(100 * up / total) if total else None,
+                    # The most recent probe answered: something is listening now.
+                    "live": bool(total) and entry.get("last_checked_at") == last_ok,
+                    "seen_min": _minutes_since(last_ok) if last_ok else None,
+                    "title": entry.get("title"),
+                }
+            )
+        cards.append(
+            {
+                "project": project,
+                "template": template,
+                "directory": docker_manager.project_directory(project),
+                "previews": previews,
+            }
+        )
+    return cards
+
+
 def manager(request: Request) -> DockerManager:
     return request.app.state.manager
 
@@ -285,11 +328,12 @@ def dashboard(request: Request):
         raise HTTPException(status_code=500, detail="workspace record missing")
     live = manager(request).status(workspace)
     if live in {"running", "exited", "created", "paused", "dead"} and live != workspace["status"]:
-        db.set_project_status(workspace["id"], live)
+        db.set_container_status(user["id"], live)
         workspace = db.get_default_project(user["id"])
     context = workspace_context(request, user, workspace)
     context["live_status"] = live
     context["ready"] = live == "running" and manager(request).is_ready(workspace)
+    context["projects"] = project_cards(request, user)
     context["running_count"] = len(manager(request).running_workspaces())
     context["running_limit"] = running_limit(db.get_settings())
     return render(request, "dashboard.html", **context)
@@ -303,7 +347,7 @@ def workspace_status(request: Request):
         raise HTTPException(status_code=404)
     live = manager(request).status(workspace)
     if live in {"running", "exited", "created", "paused", "dead"}:
-        db.set_project_status(workspace["id"], live)
+        db.set_container_status(user["id"], live)
     ready = live == "running" and manager(request).is_ready(workspace)
     context = workspace_context(request, user, workspace)
     return JSONResponse(
@@ -312,6 +356,18 @@ def workspace_status(request: Request):
             "ready": ready,
             "opencode": context["opencode_url"],
             "previews": [{"name": p["name"], "url": p["url"]} for p in context["previews"]],
+            "projects": [
+                {
+                    "slug": card["project"]["slug"],
+                    "name": card["project"]["name"],
+                    "status": card["project"]["status"],
+                    "previews": [
+                        {"name": p["name"], "url": p["url"], "up": p["up"], "total": p["total"]}
+                        for p in card["previews"]
+                    ],
+                }
+                for card in project_cards(request, user)
+            ],
         }
     )
 
@@ -344,11 +400,28 @@ def workspace_start(request: Request, csrf: str = Form("")):
             detail=str(exc)[:800],
             back="/",
         )
+    provision_projects(request, workspace)
     db.set_project_status(workspace["id"], "running")
     db.touch_project(workspace["id"])
     manager(request).reset_idle(workspace)
     db.audit(user["username"], "workspace_start")
     return RedirectResponse("/workspace/starting", status_code=303)
+
+
+def provision_projects(request: Request, workspace) -> None:
+    """Make sure every live project of this user has its directory and ports.
+
+    Runs right after the container is up (and after project creation while it
+    is running). Failures are logged, not fatal: the container itself works,
+    the project directories can be retried on the next start.
+    """
+    docker_manager = manager(request)
+    try:
+        for project in db.list_projects(int(workspace["user_id"])):
+            docker_manager.provision_project(workspace, project)
+        docker_manager.run_configure(workspace)
+    except Exception as exc:  # logged only: the container itself is up
+        log.warning("project provisioning failed for %s: %s", workspace["container_name"], exc)
 
 
 @app.post("/workspace/stop")
@@ -357,7 +430,7 @@ def workspace_stop(request: Request, csrf: str = Form("")):
     user = require_user(request)
     workspace = db.get_default_project(user["id"])
     manager(request).stop(workspace)
-    db.set_project_status(workspace["id"], "stopped")
+    db.set_container_status(user["id"], "stopped")
     db.audit(user["username"], "workspace_stop")
     return RedirectResponse("/", status_code=303)
 
@@ -401,20 +474,26 @@ def workspace_starting(request: Request):
 def workspace_pair(request: Request):
     user = require_user(request)
     workspace = db.get_default_project(user["id"])
-    live = manager(request).status(workspace)
+    return open_project_session(request, user, workspace, WORKSPACE_DIR, SESSION_TITLE)
+
+
+def open_project_session(request: Request, user, workspace, directory: str, title: str):
+    """Pair into OpenCode with a session rooted at `directory` (spec 13.8)."""
+    docker_manager = manager(request)
+    live = docker_manager.status(workspace)
     if live != "running":
-        db.set_project_status(workspace["id"], live)
+        db.set_container_status(int(workspace["user_id"]), live)
         return RedirectResponse("/workspace/starting", status_code=303)
-    if not manager(request).wait_ready(workspace, timeout=15):
+    if not docker_manager.wait_ready(workspace, timeout=15):
         return RedirectResponse("/workspace/starting", status_code=303)
     host, declared = public_host_info(request)
     session_url = ""
     try:
-        session_url = manager(request).session_link(
-            workspace, host, manager(request).open_session(workspace)
+        session_url = docker_manager.session_link(
+            workspace, host, docker_manager.open_session(workspace, directory, title)
         )
     except WorkspaceError as exc:
-        log.warning("workspace session link failed for %s: %s", user["username"], exc)
+        log.warning("session link failed for %s (%s): %s", user["username"], directory, exc)
 
     cookie: tuple[str, str] | None = None
     if session_url and server_side_pairing_allowed(host, declared):
@@ -423,12 +502,12 @@ def workspace_pair(request: Request):
         # requests answer 401 + WWW-Authenticate: Basic and the browser pops a
         # sign-in dialog for a moment.
         try:
-            cookie = manager(request).pair_cookie(workspace, host)
+            cookie = docker_manager.pair_cookie(workspace, host)
         except WorkspaceError as exc:
             log.warning("workspace session cookie failed for %s: %s", user["username"], exc)
 
-    db.touch_project(workspace["id"])
-    db.audit(user["username"], "workspace_pair")
+    db.touch_project(int(workspace["id"]))
+    db.audit(user["username"], "workspace_pair", directory)
 
     if cookie:
         name, value = cookie
@@ -444,7 +523,7 @@ def workspace_pair(request: Request):
         return response
 
     try:
-        link = manager(request).pairing_link(workspace, host)
+        link = docker_manager.pairing_link(workspace, host)
     except WorkspaceError as exc:
         return render(
             request,
@@ -461,8 +540,118 @@ def workspace_pair(request: Request):
         title="OpenCode を開いています · DevHub",
         pair_link=link,
         session_url=session_url,
-        workspace_dir=WORKSPACE_DIR,
+        workspace_dir=directory,
     )
+
+
+# ---------------------------------------------------------------------- projects
+
+
+def owned_project(request: Request, user, project_id: int):
+    project = db.get_project(project_id)
+    if not project or (int(project["user_id"]) != user["id"] and not user["is_admin"]):
+        raise HTTPException(status_code=404)
+    return project
+
+
+@app.post("/projects")
+def project_create(
+    request: Request,
+    name: str = Form(""),
+    slug: str = Form(""),
+    template_id: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    slug = slug.strip().lower()
+    name = name.strip() or slug
+    if slug == "default" or not db.valid_slug(slug):
+        return render(
+            request,
+            "error.html",
+            title="プロジェクト名が不正です",
+            detail="スラッグは3〜32文字の小文字英数字とハイフン(先頭と末尾は英数字)。`default` は予約済みです。",
+            back="/",
+        )
+    if template_id not in request.app.state.templates_map:
+        raise HTTPException(status_code=400, detail="unknown template")
+    try:
+        db.create_project(
+            user["id"],
+            slug,
+            name,
+            template_id,
+            port_count=preview_span(request.app.state.templates_map[template_id]),
+        )
+    except sqlite3.IntegrityError:
+        return render(request, "error.html", title="作成できません", detail=f"スラッグ {slug} は既に使われています。", back="/")
+    except db.PortRangeError as exc:
+        return render(request, "error.html", title="ポートを確保できません", detail=str(exc), back="/")
+    workspace = db.get_default_project(user["id"])
+    if workspace and manager(request).status(workspace) == "running":
+        # Container is up: create the directory and publish the new ports now.
+        provision_projects(request, workspace)
+    db.audit(user["username"], "create_project", slug)
+    return RedirectResponse(f"/?msg=プロジェクト {slug} を作成しました", status_code=303)
+
+
+@app.get("/projects/{project_id}/open")
+def project_open(request: Request, project_id: int):
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    workspace = db.get_default_project(int(project["user_id"]))
+    if not workspace:
+        raise HTTPException(status_code=404)
+    return open_project_session(
+        request, user, workspace, manager(request).project_directory(project), project["name"]
+    )
+
+
+@app.post("/projects/{project_id}/archive")
+def project_archive(request: Request, project_id: int, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    try:
+        db.archive_project(project_id)
+    except ValueError as exc:
+        return render(request, "error.html", title="アーカイブできません", detail=str(exc), back="/")
+    db.audit(user["username"], "archive_project", project["slug"])
+    return RedirectResponse("/?msg=プロジェクトをアーカイブしました", status_code=303)
+
+
+@app.post("/projects/{project_id}/restore")
+def project_restore(request: Request, project_id: int, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    try:
+        db.restore_project(project_id)
+    except db.PortRangeError as exc:
+        return render(request, "error.html", title="復元できません", detail=str(exc), back="/")
+    workspace = db.get_default_project(int(project["user_id"]))
+    if workspace and manager(request).status(workspace) == "running":
+        # Ports may have moved while archived: rewrite .devhub.json + AGENTS.md.
+        provision_projects(request, workspace)
+    db.audit(user["username"], "restore_project", project["slug"])
+    return RedirectResponse("/?msg=プロジェクトを復元しました", status_code=303)
+
+
+@app.post("/projects/{project_id}/delete")
+def project_delete(request: Request, project_id: int, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    workspace = db.get_default_project(int(project["user_id"]))
+    if workspace and manager(request).status(workspace) == "running":
+        manager(request).remove_project_directory(workspace, project)
+    try:
+        db.delete_project_row(project_id)
+    except ValueError as exc:
+        return render(request, "error.html", title="削除できません", detail=str(exc), back="/")
+    db.audit(user["username"], "delete_project", project["slug"])
+    return RedirectResponse("/?msg=プロジェクトを削除しました", status_code=303)
 
 
 # ------------------------------------------------------------------------ admin
@@ -701,9 +890,12 @@ def admin_save_settings(
         host = public_host_info(request, settings)[0]
         failures = []
         for workspace in db.list_projects():
+            if workspace["slug"] != "default":
+                continue
             if manager(request).status(workspace) == "running":
                 try:
                     manager(request).restart(workspace, settings, host)
+                    provision_projects(request, workspace)
                 except Exception as exc:
                     failures.append(f"{workspace['container_name']}: {exc}")
         if failures:
@@ -747,6 +939,8 @@ def _idle_pass(app: FastAPI) -> None:
     docker_manager: DockerManager = app.state.manager
     now = datetime.now(timezone.utc)
     for workspace in db.list_projects():
+        if workspace["slug"] != "default":
+            continue  # extra projects share the default container
         if docker_manager.status(workspace) != "running":
             continue
         try:
@@ -766,18 +960,40 @@ def _idle_pass(app: FastAPI) -> None:
         log.info("stopping idle workspace %s", workspace["container_name"])
         try:
             docker_manager.stop(workspace)
-            db.set_project_status(workspace["id"], "stopped")
+            db.set_container_status(int(workspace["user_id"]), "stopped")
             db.audit("system", "idle_stop", workspace["container_name"])
         except Exception:
             log.exception("failed to stop idle workspace")
 
 
+def _probe_pass(app: FastAPI) -> None:
+    """Probe every preview port of every live project (spec 13.7).
+
+    The portal shares the host network namespace, so 127.0.0.1:<published port>
+    reaches the workspace exactly as the user's browser would.
+    """
+    docker_manager: DockerManager = app.state.manager
+    running = set(docker_manager.running_workspaces())
+    if not running:
+        return
+    containers = {int(p["user_id"]): p for p in db.list_projects() if p["slug"] == "default"}
+    for project in db.list_projects():
+        container = containers.get(int(project["user_id"]))
+        if container is None or container["container_name"] not in running:
+            continue
+        for port in docker_manager.preview_ports(project):
+            ok, status_code, title = docker_manager.probe_preview(port["port"])
+            db.record_probe(int(project["id"]), port["port"], ok, status_code, title)
+    db.prune_probes()
+
+
 async def _idle_loop(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(60)
-        try:
-            await asyncio.to_thread(_idle_pass, app)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("idle monitor failed")
+        for pass_fn in (_idle_pass, _probe_pass):
+            try:
+                await asyncio.to_thread(pass_fn, app)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("%s failed", pass_fn.__name__)

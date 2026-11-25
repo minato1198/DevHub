@@ -29,9 +29,10 @@ RUN userdel -r ubuntu 2>/dev/null || true \
     && useradd -m -u 1000 -g 1000 -s /bin/bash dev
 
 COPY configure.py /usr/local/lib/devhub/configure.py
+COPY devhub-port /usr/local/bin/devhub-port
 COPY start.sh /usr/local/bin/devhub-start
 COPY start-dev.sh /usr/local/bin/devhub-start-dev
-RUN chmod +x /usr/local/bin/devhub-start /usr/local/bin/devhub-start-dev
+RUN chmod +x /usr/local/bin/devhub-start /usr/local/bin/devhub-start-dev /usr/local/bin/devhub-port
 
 ENV HOME=/home/dev
 WORKDIR /home/dev/workspace

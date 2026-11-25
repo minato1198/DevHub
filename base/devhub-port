@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Print one preview port for the current project.
+
+Usage: devhub-port <name>        e.g. devhub-port "Next.js"
+
+Reads .devhub.json from the current directory (written by the portal, spec
+13.5). When the file is missing or has no entry for <name>, falls back to the
+template's classic port so older workspaces keep working.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+DEFAULTS = {"Web": 5173, "API": 8000, "Next.js": 3000}
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not sys.argv[1].strip():
+        print("usage: devhub-port <port-name>", file=sys.stderr)
+        return 2
+    name = sys.argv[1].strip()
+    try:
+        data = json.loads((Path.cwd() / ".devhub.json").read_text(encoding="utf-8"))
+        port = int(data.get("ports", {}).get(name))
+        if port > 0:
+            print(port)
+            return 0
+    except (OSError, ValueError, TypeError):
+        pass
+    port = DEFAULTS.get(name)
+    if port is None:
+        print(f"devhub-port: no port named {name!r} in .devhub.json", file=sys.stderr)
+        return 1
+    print(port)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

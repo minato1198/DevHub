@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 import socket
 import time
 import urllib.error
@@ -19,13 +20,20 @@ import urllib.request
 import docker
 from docker.errors import APIError, DockerException, NotFound
 
+from .templates_repo import OPENCODE_PORT
+
 log = logging.getLogger("devhub.docker")
 
 PAIR_RE = re.compile(r"https?://\S+/auth/connect/\S+")
 COOKIE_VALUE_RE = re.compile(r"[A-Za-z0-9._-]{1,512}")
+TITLE_RE = re.compile(r"<title[^>]*>([^<]{1,160})", re.IGNORECASE)
 MANAGED_LABEL = "devhub.managed"
 # OpenCode deep links are /server/<base64url(origin)>/session/<session id>.
 WORKSPACE_DIR = "/home/dev/workspace"
+# Extra projects of the same user live here, sharing the one container (spec 13.1).
+PROJECTS_DIR = "/home/dev/projects"
+# Common image holding every starter with pre-installed dependencies (spec 13.6).
+WORKSPACE_IMAGE = "devhub/workspace:latest"
 # OpenCode mints its session cookie with a 30 day lifetime.
 SESSION_COOKIE_MAX_AGE = 30 * 24 * 3600
 SESSION_TITLE = "DevHub"
@@ -128,6 +136,19 @@ class DockerManager:
         except (NotFound, DockerException):
             return image
 
+    def _selected_image(self, template: dict) -> str:
+        """Prefer the common workspace image; fall back to the template image.
+
+        devhub/workspace:latest carries every starter (spec 13.6), so one
+        image serves any template choice. Template images stay usable when it
+        has not been built.
+        """
+        try:
+            self.client.images.get(WORKSPACE_IMAGE)
+            return WORKSPACE_IMAGE
+        except (NotFound, DockerException):
+            return template["image"]
+
     def _sidecar_env(self, spec: dict, env: dict) -> dict[str, str]:
         merged = {str(k): str(v) for k, v in spec.get("env", {}).items()}
         merged.update({k: v for k, v in env.items() if k.startswith("LLM_")})
@@ -173,7 +194,7 @@ class DockerManager:
             if spec.get("name")
         ]
         payload = {
-            "image": self._image_id(template["image"]),
+            "image": self._image_id(self._selected_image(template)),
             "ports": ports,
             "env": {k: v for k, v in env.items() if not k.startswith("DEVHUB_")},
             "memory": self.cfg.WORKSPACE_MEMORY,
@@ -188,7 +209,7 @@ class DockerManager:
 
     def start(self, ws, settings: dict, public_host: str = "") -> None:
         template = self.template(ws["template_id"])
-        image = template["image"]
+        image = self._selected_image(template)
         self._ensure_image(image)
         network = self._ensure_network(ws)
         self._ensure_volume(ws["volume"], ws)
@@ -393,6 +414,119 @@ class DockerManager:
             time.sleep(1.5)
         return False
 
+    # ------------------------------------------------------------- project dirs
+
+    def project_directory(self, project) -> str:
+        """Container path of a project (spec 13.1): default keeps /home/dev/workspace."""
+        if project["slug"] == "default":
+            return WORKSPACE_DIR
+        return f"{PROJECTS_DIR}/{project['slug']}"
+
+    def preview_ports(self, project) -> list[dict]:
+        """Preview ports of a project as [{name, port}]; container port == host port."""
+        template = self.template(project["template_id"])
+        return [
+            {"name": port["name"], "port": int(project["port_start"]) + int(port["offset"]) - 1}
+            for port in template["ports"]
+            if int(port["offset"]) > 0
+        ]
+
+    def provision_project(self, ws, project) -> None:
+        """Create the project directory with starter, .devhub.json (spec 13.5).
+
+        Idempotent — safe on every start and right after a project is created
+        while the container is running. Files land owned by `dev`.
+        """
+        directory = shlex.quote(self.project_directory(project))
+        starter = shlex.quote(f"/opt/starters/{project['template_id']}")
+        container = self.client.containers.get(ws["container_name"])
+        # Copy the starter unless it was already copied (.devhub-provisioned).
+        # Portal-written files (.devhub.json, AGENTS.md) do not count as user
+        # content, so a project created while an old image lacked the starter
+        # still gets seeded after the container is recreated.
+        result = container.exec_run(
+            [
+                "bash", "-lc",
+                f"mkdir -p {directory} && "
+                f"if [ -d {starter} ] && [ ! -e {directory}/.devhub-provisioned ] "
+                f"&& [ -z \"$(ls -A {directory} -I .devhub.json -I AGENTS.md -I .git)\" ]; then "
+                f"cp -a {starter}/. {directory}/ && touch {directory}/.devhub-provisioned; fi",
+            ],
+            user="dev",
+            demux=False,
+        )
+        if result.exit_code != 0:
+            raise WorkspaceError(
+                f"could not provision {self.project_directory(project)}: "
+                f"{(result.output or b'').decode('utf-8', 'replace')[:200]}"
+            )
+        payload = {
+            "slug": project["slug"],
+            "name": project["name"],
+            "template": project["template_id"],
+            "opencode": {"container": OPENCODE_PORT, "host": int(ws["base_port"])},
+            "ports": {p["name"]: p["port"] for p in self.preview_ports(project)},
+        }
+        blob = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        result = container.exec_run(
+            ["bash", "-lc", f"echo {blob} | base64 -d > {directory}/.devhub.json"],
+            user="dev",
+            demux=False,
+        )
+        if result.exit_code != 0:
+            raise WorkspaceError(
+                f"could not write {self.project_directory(project)}/.devhub.json: "
+                f"{(result.output or b'').decode('utf-8', 'replace')[:200]}"
+            )
+
+    def run_configure(self, ws) -> None:
+        """Refresh AGENTS.md (and git repos) for every provisioned project."""
+        container = self.client.containers.get(ws["container_name"])
+        result = container.exec_run(
+            ["python3", "/usr/local/lib/devhub/configure.py"],
+            user="dev",
+            demux=False,
+        )
+        if result.exit_code != 0:
+            log.warning(
+                "configure.py failed in %s: %s",
+                ws["container_name"],
+                (result.output or b"").decode("utf-8", "replace")[:200],
+            )
+
+    def remove_project_directory(self, ws, project) -> None:
+        """Delete a project's directory when the project is deleted (volume kept otherwise)."""
+        if project["slug"] == "default":
+            return
+        directory = shlex.quote(self.project_directory(project))
+        try:
+            self.client.containers.get(ws["container_name"]).exec_run(
+                ["bash", "-lc", f"rm -rf {directory}"], user="dev", demux=False
+            )
+        except (NotFound, APIError, DockerException) as exc:
+            log.warning("could not remove %s: %s", directory, exc)
+
+    # ------------------------------------------------------------------ probes
+
+    def probe_preview(self, host_port: int) -> tuple[bool, int | None, str | None]:
+        """GET http://127.0.0.1:<port>/ and report (listening, status, page title).
+
+        Any HTTP answer — even a 404 — proves something is listening on the
+        published port; a connection failure means the app is not up.
+        """
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{host_port}/", headers={"Accept": "text/html"}
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                body = response.read(32768).decode("utf-8", "replace")
+                match = TITLE_RE.search(body)
+                return True, response.status, (match.group(1).strip() if match else None)
+        except urllib.error.HTTPError as exc:
+            return True, exc.code, None
+        except (urllib.error.URLError, OSError, ValueError):
+            return False, None, None
+
     def pairing_link(self, ws, public_host: str) -> str:
         template = self.template(ws["template_id"])
         opencode = next((p for p in template["ports"] if p["offset"] == 0), None)
@@ -489,8 +623,8 @@ class DockerManager:
                 f"opencode api returned unexpected output: {output.strip()[:400]}"
             ) from exc
 
-    def open_session(self, ws) -> str:
-        """Return a session id rooted at the workspace, reusing an unused one."""
+    def open_session(self, ws, directory: str = WORKSPACE_DIR, title: str = SESSION_TITLE) -> str:
+        """Return a session id rooted at the project directory, reusing an unused one."""
         listed = self._opencode_api(ws, "GET", "/api/session")
         for session in listed.get("data", []):
             location = session.get("location") or {}
@@ -498,7 +632,7 @@ class DockerManager:
             created_at = stamp.get("created")
             if (
                 session.get("id")
-                and location.get("directory") == WORKSPACE_DIR
+                and location.get("directory") == directory
                 and created_at
                 and created_at == stamp.get("updated")
             ):
@@ -507,7 +641,7 @@ class DockerManager:
             ws,
             "POST",
             "/api/session",
-            {"location": {"directory": WORKSPACE_DIR}, "title": SESSION_TITLE},
+            {"location": {"directory": directory}, "title": title},
         )
         session_id = (response.get("data") or {}).get("id")
         if not session_id:

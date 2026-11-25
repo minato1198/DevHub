@@ -5,14 +5,16 @@ from __future__ import annotations
 import re
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import auth
 from .config import settings as cfg
 
 # v1: one workspaces row per user (UNIQUE user_id).
 # v2: projects table, several rows per user, preview port block per project.
-SCHEMA_VERSION = 2
+# v3: shared-container model — only the default project row carries the
+#     container/network/volume names; extra projects ride on it (NULL columns).
+SCHEMA_VERSION = 3
 
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 
@@ -38,9 +40,9 @@ CREATE TABLE IF NOT EXISTS projects (
     slug              TEXT    NOT NULL,
     name              TEXT    NOT NULL,
     template_id       TEXT    NOT NULL,
-    container_name    TEXT    NOT NULL UNIQUE,
-    network           TEXT    NOT NULL UNIQUE,
-    volume            TEXT    NOT NULL UNIQUE,
+    container_name    TEXT    UNIQUE,          -- NULL: rides on the user's default container
+    network           TEXT    UNIQUE,
+    volume            TEXT    UNIQUE,
     base_port         INTEGER NOT NULL,          -- start of the user's block (OpenCode)
     port_start        INTEGER NOT NULL,          -- first preview port of this project
     port_count        INTEGER NOT NULL,          -- how many preview ports it owns
@@ -53,6 +55,17 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS projects_active_port
     ON projects(port_start) WHERE archived_at IS NULL;
+CREATE TABLE IF NOT EXISTS preview_probes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    port        INTEGER NOT NULL,
+    checked_at  TEXT    NOT NULL,
+    ok          INTEGER NOT NULL,
+    status_code INTEGER,
+    title       TEXT
+);
+CREATE INDEX IF NOT EXISTS preview_probes_lookup
+    ON preview_probes(project_id, port, checked_at);
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -100,6 +113,7 @@ def init() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
         _migrate(conn)
+        _migrate_shared_container(conn)
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -146,6 +160,63 @@ def _migrate(conn: sqlite3.Connection) -> None:
             )
         conn.execute("ALTER TABLE workspaces RENAME TO workspaces_v1")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _migrate_shared_container(conn: sqlite3.Connection) -> None:
+    """v2 -> v3: only the default project owns the container stack.
+
+    The v2 table declared container_name/network/volume NOT NULL, so extra
+    projects had to invent names they never used. SQLite cannot relax NOT
+    NULL in place: rebuild the table, keep the default rows' names and NULL
+    out the rest. Idempotent — it runs only while the columns are NOT NULL.
+    """
+    columns = conn.execute("PRAGMA table_info(projects)").fetchall()
+    if not columns or not any(c[1] == "container_name" and c[3] for c in columns):
+        return
+    # Early v2 drafts had no archived_at column; treat them as unarchived.
+    archived_col = "archived_at" if any(c[1] == "archived_at" for c in columns) else "NULL"
+    conn.execute("BEGIN")
+    conn.execute(
+        """CREATE TABLE projects_v3 (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id           INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slug              TEXT    NOT NULL,
+    name              TEXT    NOT NULL,
+    template_id       TEXT    NOT NULL,
+    container_name    TEXT    UNIQUE,
+    network           TEXT    UNIQUE,
+    volume            TEXT    UNIQUE,
+    base_port         INTEGER NOT NULL,
+    port_start        INTEGER NOT NULL,
+    port_count        INTEGER NOT NULL,
+    opencode_password TEXT    NOT NULL,
+    status            TEXT    NOT NULL DEFAULT 'stopped',
+    last_active       TEXT,
+    archived_at       TEXT,
+    created_at        TEXT    NOT NULL,
+    UNIQUE(user_id, slug)
+)"""
+    )
+    conn.execute(
+        f"""INSERT INTO projects_v3
+             (id, user_id, slug, name, template_id, container_name, network, volume,
+              base_port, port_start, port_count, opencode_password, status,
+              last_active, archived_at, created_at)
+           SELECT id, user_id, slug, name, template_id,
+                  CASE WHEN slug = 'default' THEN container_name END,
+                  CASE WHEN slug = 'default' THEN network END,
+                  CASE WHEN slug = 'default' THEN volume END,
+                  base_port, port_start, port_count, opencode_password, status,
+                  last_active, {archived_col} AS archived_at, created_at
+           FROM projects"""
+    )
+    conn.execute("DROP TABLE projects")
+    conn.execute("ALTER TABLE projects_v3 RENAME TO projects")
+    conn.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS projects_active_port
+           ON projects(port_start) WHERE archived_at IS NULL"""
+    )
+    conn.execute("COMMIT")
 
 
 def bootstrap() -> str | None:
@@ -208,8 +279,7 @@ def list_users() -> list[sqlite3.Row]:
                FROM users u
                LEFT JOIN projects p ON p.id = (
                    SELECT id FROM projects
-                   WHERE user_id = u.id AND archived_at IS NULL
-                   ORDER BY port_start LIMIT 1
+                   WHERE user_id = u.id AND slug = 'default'
                )
                ORDER BY u.slot"""
         ).fetchall()
@@ -285,12 +355,7 @@ def set_user_template(user_id: int, template_id: str) -> None:
     with connect() as conn:
         conn.execute("UPDATE users SET template_id = ? WHERE id = ?", (template_id, user_id))
         conn.execute(
-            """UPDATE projects SET template_id = ?
-               WHERE id = (
-                   SELECT id FROM projects
-                   WHERE user_id = ? AND archived_at IS NULL
-                   ORDER BY port_start LIMIT 1
-               )""",
+            "UPDATE projects SET template_id = ? WHERE user_id = ? AND slug = 'default'",
             (template_id, user_id),
         )
         _audit(conn, "admin", "set_template", f"{user_id}:{template_id}")
@@ -350,9 +415,14 @@ def _insert_project(
 ) -> int:
     base_port = _block_start(slot)
     port_start = allocate_port_start(conn, user_id, port_count)
-    # The default project keeps the v1 names so existing containers and
-    # volumes are adopted as-is after the migration.
-    suffix = "" if slug == "default" else f"-{slug}"
+    # The default project keeps the v1 names and owns the user's container;
+    # extra projects ride on it and carry no container/network/volume of their
+    # own (spec 13.1: one container per user).
+    names = (
+        (f"devhub-ws-{username}", f"devhub-net-{username}", f"devhub-home-{username}")
+        if slug == "default"
+        else (None, None, None)
+    )
     conn.execute(
         """INSERT INTO projects
              (user_id, slug, name, template_id, container_name, network, volume,
@@ -363,9 +433,9 @@ def _insert_project(
             slug,
             name or slug,
             template_id,
-            f"devhub-ws-{username}{suffix}",
-            f"devhub-net-{username}{suffix}",
-            f"devhub-home-{username}{suffix}",
+            names[0],
+            names[1],
+            names[2],
             base_port,
             port_start,
             port_count,
@@ -412,19 +482,11 @@ def get_project(project_id: int) -> sqlite3.Row | None:
         return conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
 
 
-def get_project_by_container(container_name: str) -> sqlite3.Row | None:
-    with connect() as conn:
-        return conn.execute(
-            "SELECT * FROM projects WHERE container_name = ?", (container_name,)
-        ).fetchone()
-
-
 def get_default_project(user_id: int) -> sqlite3.Row | None:
+    """The project that owns the user's container stack."""
     with connect() as conn:
         return conn.execute(
-            """SELECT * FROM projects
-               WHERE user_id = ? AND archived_at IS NULL
-               ORDER BY port_start LIMIT 1""",
+            "SELECT * FROM projects WHERE user_id = ? AND slug = 'default'",
             (user_id,),
         ).fetchone()
 
@@ -507,6 +569,64 @@ def delete_project_row(project_id: int) -> None:
             raise ValueError("the default project cannot be deleted")
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         _audit(conn, "portal", "delete_project", str(project_id))
+
+
+# ----------------------------------------------------------------- preview probes
+
+
+def set_container_status(user_id: int, status: str) -> None:
+    """A container-level status change shows on every live project of the user."""
+    with connect() as conn:
+        conn.execute(
+            "UPDATE projects SET status = ? WHERE user_id = ? AND archived_at IS NULL",
+            (status, user_id),
+        )
+
+
+def record_probe(project_id: int, port: int, ok: bool, status_code: int | None = None, title: str | None = None) -> None:
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO preview_probes(project_id, port, checked_at, ok, status_code, title)
+               VALUES(?, ?, ?, ?, ?, ?)""",
+            (project_id, port, now_iso(), int(ok), status_code, title),
+        )
+
+
+def probe_stats(project_id: int, hours: int = 24) -> dict[int, dict]:
+    """Per-port summary of the recent probe window.
+
+    {port: {total, up, last_ok_at, last_checked_at, title}} — `up / total` is
+    how much of the window the app was answering, `title` is the page title
+    the portal last saw on that port.
+    """
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT port, checked_at, ok, title FROM preview_probes
+               WHERE project_id = ? AND checked_at >= ?
+               ORDER BY port, checked_at""",
+            (project_id, since),
+        ).fetchall()
+    stats: dict[int, dict] = {}
+    for row in rows:
+        entry = stats.setdefault(
+            int(row["port"]),
+            {"total": 0, "up": 0, "last_ok_at": None, "last_checked_at": None, "title": None},
+        )
+        entry["total"] += 1
+        if row["ok"]:
+            entry["up"] += 1
+            entry["last_ok_at"] = row["checked_at"]
+            if row["title"]:
+                entry["title"] = row["title"]
+        entry["last_checked_at"] = row["checked_at"]
+    return stats
+
+
+def prune_probes(hours: int = 48) -> int:
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with connect() as conn:
+        return conn.execute("DELETE FROM preview_probes WHERE checked_at < ?", (cutoff,)).rowcount
 
 
 # ------------------------------------------------------------------------- settings

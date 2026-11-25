@@ -2,4 +2,6 @@ node_modules/
 .next/
 out/
 .devhub-initialized
+.devhub.json
+.devhub-provisioned
 *.log

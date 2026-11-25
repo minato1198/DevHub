@@ -775,7 +775,7 @@ curl http://localhost:8080/healthz   # {"status":"ok","templates":3,"running_wor
 
 <section id="s13">
   <h2><span class="n">13</span>複数プロジェクトとポート割当（設計）</h2>
-  <p class="note"><span class="k">この章の位置づけ</span>「1ユーザー1コンテナ」は変えずに、その中で複数のアプリを並行して動かすための設計。段階1（<code>projects</code> テーブル・既存データ移行・プレビュー用ポート帯の公開）は実装済み。段階2以降は未実装で、実装状況は 13.8 にまとめる。</p>
+  <p class="note"><span class="k">この章の位置づけ</span>「1ユーザー1コンテナ」は変えずに、その中で複数のアプリを並行して動かすための設計。段階1〜3 (<code>projects</code> テーブル・既存データ移行・ポート帯の公開・共通イメージ・<code>projects/</code> ディレクトリ・ポータル UI) は実装済み。実装状況は 13.8 にまとめる。</p>
 
   <h3 id="s13-1"><span class="n">13.1</span>モデル</h3>
   <p>これまでの「ワークスペース = ユーザー1人」を、「ワークスペース = ユーザー1人のコンテナ、プロジェクト = その中のアプリ」に読み替える。コンテナ・volume・メモリ上限はユーザーに1つで、プロジェクトを増やしても増えない。</p>
@@ -917,16 +917,16 @@ dev:
   </ul>
 
   <h3 id="s13-7"><span class="n">13.7</span>データベース</h3>
-  <p><code>workspaces</code> を <code>projects</code> に置き換える。<code>user_id</code> の UNIQUE を外し、1ユーザーに複数行を許す。</p>
+  <p><code>workspaces</code> を <code>projects</code> に置き換える。<code>user_id</code> の UNIQUE を外し、1ユーザーに複数行を許す。コンテナ列は <code>default</code> プロジェクトだけが持ち、他のプロジェクトは NULL (ユーザーのデフォルトコンテナに相乗り)。</p>
   <pre><code>CREATE TABLE projects (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id           INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   slug              TEXT    NOT NULL,
   name              TEXT    NOT NULL,
   template_id       TEXT    NOT NULL,
-  container_name    TEXT    NOT NULL UNIQUE,
-  network           TEXT    NOT NULL UNIQUE,
-  volume            TEXT    NOT NULL UNIQUE,
+  container_name    TEXT    UNIQUE,           -- NULL: 共通コンテナに相乗り
+  network           TEXT    UNIQUE,
+  volume            TEXT    UNIQUE,
   base_port         INTEGER NOT NULL,           -- ユーザー帯の先頭 (OpenCode)
   port_start        INTEGER NOT NULL,           -- プレビュー小塊の先頭
   port_count        INTEGER NOT NULL,           -- 小塊の長さ
@@ -934,25 +934,35 @@ dev:
   status            TEXT    NOT NULL DEFAULT 'stopped',
   last_active       TEXT,
   archived_at       TEXT,
-  created_at        TEXT    NOT NULL,
+  created_at        TEXT NOT NULL,
   UNIQUE(user_id, slug)
 );
 CREATE UNIQUE INDEX projects_active_port
-  ON projects(port_start) WHERE archived_at IS NULL;</code></pre>
-  <p>移行は <code>db.init()</code> の中で1回だけ行う。既存の <code>workspaces</code> 行を <code>slug='default'</code> のプロジェクトとしてコピーし、元のテーブルは <code>workspaces_v1</code> にリネームして残す (ロールバック用)。<code>PRAGMA user_version</code> を 2 にする。</p>
+  ON projects(port_start) WHERE archived_at IS NULL;
+CREATE TABLE preview_probes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  port        INTEGER NOT NULL,
+  checked_at  TEXT NOT NULL,
+  ok          INTEGER NOT NULL,
+  status_code INTEGER,
+  title       TEXT
+);</code></pre>
+  <p>移行は <code>db.init()</code> の中で行う。v1 の <code>workspaces</code> 行は <code>slug='default'</code> のプロジェクトとしてコピーし、元のテーブルは <code>workspaces_v1</code> にリネームして残す (ロールバック用)。v2 からの移行では NOT NULL だったコンテナ列を NULL 化するためテーブルを作り直し、<code>default</code> 行だけ名前を残す。どちらも冪等 (該当テーブル/列がなければ何もしない)。<code>PRAGMA user_version</code> を 3 にする。</p>
+  <p><code>preview_probes</code> はポータルが60秒ごとに各プレビューポートへ GET を送った結果 (開いているか・ステータスコード・ページタイトル)。ダッシュボードの「公開中 / 待受なし」バッジと24時間の稼働率はここから計算し、48時間より古い行は削除する。</p>
 
   <h3 id="s13-8"><span class="n">13.8</span>段階導入</h3>
   <div class="tw">
     <table>
     <thead><tr><th>段階</th><th>内容</th><th>状態</th></tr></thead>
     <tbody>
-      <tr><td>1</td><td><code>projects</code> テーブル・既存データ移行・ポート帯の publish</td><td>実装済み (この版)</td></tr>
-      <tr><td>2</td><td>共通イメージ・<code>projects/</code> ディレクトリ・starter 展開・<code>devhub-port</code>・AGENTS.md のポート表</td><td>未実装</td></tr>
-      <tr><td>3</td><td>ポータル UI (作成・アーカイブ・復元・削除)・許可テンプレート・プロジェクトごとのセッション</td><td>未実装</td></tr>
+      <tr><td>1</td><td><code>projects</code> テーブル・既存データ移行・ポート帯の publish</td><td>実装済み</td></tr>
+      <tr><td>2</td><td>共通イメージ・<code>projects/</code> ディレクトリ・starter 展開・<code>devhub-port</code>・AGENTS.md のポート表</td><td>実装済み (この版)</td></tr>
+      <tr><td>3</td><td>ポータル UI (作成・アーカイブ・復元・削除)・許可テンプレート・プロジェクトごとのセッション</td><td>実装済み (この版)</td></tr>
     </tbody>
     </table>
   </div>
-  <p>段階1では既存の画面と URL は変わらない (default プロジェクトだけが存在する)。段階2で starter が割当ポートで待ち受けるようになり、段階3でユーザーがプロジェクトを増やせる。</p>
+  <p>段階1で既存の画面と URL は変わらない (default プロジェクトだけが存在する)。段階2で starter が割当ポートで待ち受け、段階3でユーザーがプロジェクトを増やせる。段階3の OpenCode は引き続きコンテナ内で1つだけ動き、プロジェクトごとのリンクは同じ OpenCode の別ディレクトリのセッションを開く。</p>
 
   <h3 id="s13-9"><span class="n">13.9</span>制約</h3>
   <ul>
@@ -961,7 +971,7 @@ CREATE UNIQUE INDEX projects_active_port
     <li>停止・アイドル停止はコンテナ単位。1つのアプリだけを止める操作はない。</li>
     <li>ポートを <code>--port</code> で受け取れないアプリは同居できない。</li>
     <li><code>WORKSPACE_SLOT_STRIDE</code> を変えると全ユーザーのポート帯が変わる。移行時は注意。</li>
-    <li>段階1では <code>default</code> プロジェクトをアーカイブ・削除できない (画面と管理一覧が default を前提にしている)。段階3で解除する。</li>
+    <li><code>default</code> プロジェクトはアーカイブ・削除できない (画面と管理一覧が default を経由してユーザーを解決するため)。他のプロジェクトはアーカイブするとポート帯を返す。</li>
   </ul>
 </section>
 
@@ -970,7 +980,7 @@ CREATE UNIQUE INDEX projects_active_port
 
 <footer>
   <div class="wrap">
-    根拠: platform/app/{main,db,docker_manager,config,templates_repo}.py・base/{Dockerfile,start.sh,start-dev.sh,configure.py}・templates/*/template.json・compose.platform.yaml、および devhub-ws-admin の docker inspect とコンテナ内実測 (commit 6ead538 のコード / 2026-11-24)。
+    根拠: platform/app/{main,db,docker_manager,config,templates_repo}.py・base/{Dockerfile,start.sh,start-dev.sh,configure.py,devhub-port}・workspace/Dockerfile・templates/*/template.json・compose.platform.yaml、および devhub-ws-admin の docker inspect とコンテナ内実測 (2026-11-25 の作業ツリー)。
   </div>
 </footer>
 

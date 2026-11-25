@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # Files are edited on Windows; make sure Docker never sees CRLF in scripts.
-find base templates -type f \( -name '*.sh' -o -name '*.py' -o -name 'Dockerfile' -o -name 'Makefile' \) \
+find base templates workspace -type f \( -name '*.sh' -o -name '*.py' -o -name '*.json' -o -name 'Dockerfile' -o -name 'Makefile' -o -name 'devhub-port' \) \
   -exec sed -i 's/\r$//' {} +
 
 echo "==> building devhub/base:latest"
@@ -34,5 +34,12 @@ PY
     exit 1
   fi
 done
+
+echo "==> building devhub/workspace:latest"
+docker build -f workspace/Dockerfile -t devhub/workspace:latest .
+if ! docker image inspect devhub/workspace:latest >/dev/null 2>&1; then
+  echo "build failed for devhub/workspace:latest" >&2
+  exit 1
+fi
 
 docker image ls --filter reference='devhub/*' --format 'table {{.Repository}}:{{.Tag}}\t{{.Size}}'

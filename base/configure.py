@@ -3,6 +3,7 @@
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 
@@ -13,6 +14,8 @@ def env(name: str, default: str = "") -> str:
 # Markers of the block DevHub owns inside the workspace's AGENTS.md.
 DEVHUB_BEGIN = "<!-- BEGIN DEVHUB -->"
 DEVHUB_END = "<!-- END DEVHUB -->"
+
+OPENCODE_PORT = 4096
 
 
 def parse_ports(raw: str) -> list[tuple[str, int, int]]:
@@ -30,6 +33,50 @@ def parse_ports(raw: str) -> list[tuple[str, int, int]]:
     return rows
 
 
+def project_ports(project_dir: Path) -> list[tuple[str, int, int]] | None:
+    """Preview ports from the project's .devhub.json as (name, container, host).
+
+    Spec 13.3: preview container and host port are the same number, and
+    .devhub.json (written by the portal) is the single source of truth. The
+    OpenCode row keeps its real container port so the block can name the
+    published OpenCode URL. Returns None when the file is absent so callers
+    fall back to DEVHUB_PORTS.
+    """
+    try:
+        data = json.loads((project_dir / ".devhub.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    rows: list[tuple[str, int, int]] = []
+    opencode = data.get("opencode") or {}
+    try:
+        host_port = int(opencode.get("host", OPENCODE_PORT))
+    except (TypeError, ValueError):
+        host_port = OPENCODE_PORT
+    rows.append(("OpenCode", OPENCODE_PORT, host_port))
+    for name, value in (data.get("ports") or {}).items():
+        try:
+            port = int(value)
+        except (TypeError, ValueError):
+            continue
+        if port > 0:
+            rows.append((str(name), port, port))
+    rows.sort(key=lambda row: row[2])
+    return rows
+
+
+def ensure_git(project_dir: Path) -> None:
+    """Every project is its own repository (spec 13.1)."""
+    if (project_dir / ".git").exists():
+        return
+    try:
+        subprocess.run(
+            ["git", "init", "-q", "--initial-branch=main", str(project_dir)],
+            check=False,
+        )
+    except OSError:
+        pass
+
+
 def current_branch(workspace: Path) -> str:
     """Branch name from .git/HEAD, or "" when detached or unreadable."""
     try:
@@ -42,26 +89,32 @@ def current_branch(workspace: Path) -> str:
 def devhub_block(workspace: Path) -> str:
     container = env("DEVHUB_CONTAINER", "devhub-workspace")
     host = env("DEVHUB_PUBLIC_HOST", "localhost")
-    ports = parse_ports(env("DEVHUB_PORTS"))
+    ports = project_ports(workspace) or parse_ports(env("DEVHUB_PORTS"))
     rows = "\n".join(
         f"| {name} | `{container_port}` | <http://{host}:{host_port}> |"
         for name, container_port, host_port in ports
     )
     branch = current_branch(workspace)
     if branch:
-        git_start = f"`/home/dev/workspace` は git リポジトリ(現在のブランチ `{branch}`)。"
+        git_start = f"`{workspace}` は git リポジトリ(現在のブランチ `{branch}`)。"
     elif (workspace / ".git").exists():
-        git_start = "`/home/dev/workspace` は git リポジトリだが HEAD がブランチを指していない。`git status` で状態を確認してから作業する。"
+        git_start = f"`{workspace}` は git リポジトリだが HEAD がブランチを指していない。`git status` で状態を確認してから作業する。"
     else:
-        git_start = "`/home/dev/workspace` はまだ git リポジトリではない。最初に `git init -b main` する。"
-    return f"""{DEVHUB_BEGIN} DevHub がワークスペース起動ごとにこのブロックを書き換えます。ブロックの外は自由に編集してよい。
+        git_start = f"`{workspace}` はまだ git リポジトリではない。最初に `git init -b main` する。"
+    siblings = ""
+    if workspace.parent.name == "projects":
+        siblings = (
+            "\n- このコンテナには他のプロジェクトもある(`/home/dev/workspace` と `/home/dev/projects/*`)。\n"
+            "  上の表はあなた专属のポートだけ。他のプロジェクトのディレクトリやポートには触らない。\n"
+        )
+    return f"""{DEVHUB_BEGIN} DevHub がプロジェクト起動ごとにこのブロックを書き換えます。ブロックの外は自由に編集してよい。
 
-# このワークスペースについて
+# このプロジェクトについて
 
 あなたは DevHub の Docker コンテナ `{container}` の中(Linux、ユーザー `dev`)で作業している。
 プロジェクトディレクトリは `{workspace}`。あなたが実行するコマンドはすべてこのコンテナの中で動く。
 `/home/dev` は永続 volume なので、ファイルはここに置けば再起動後も残る。
-
+{siblings}
 ## 画面の見せ方(重要)
 
 ユーザーのブラウザはあなたの `localhost` / `127.0.0.1` に到達できない。コンテナのポートは DevHub が下の URL に公開している。
@@ -70,8 +123,10 @@ def devhub_block(workspace: Path) -> str:
 |---|---|---|
 {rows}
 
+- 開発サーバーは上の表のポートでのみ待ち受けさせること。`5173` / `3000` / `8000` をそのまま使わない。
+  起動コマンドは `devhub-port <名前>` でポートを取得する(`make api` / `make web` がそうしている)。
 - 開発サーバーを起動したら、必ず上の公開 URL を提示する。`http://localhost:5173` のようなローカル URL をユーザーに開かせない。
-- サーバーは `0.0.0.0` にバインドする(`uvicorn --host 0.0.0.0`、`npm run dev -- --host 0.0.0.0`)。`localhost` 限定だと公開 URL 経由で開けない。
+- サーバーは `0.0.0.0` にバインドする(`uvicorn --host 0.0.0.0`、`npm run dev -- --host 0.0.0.0`)。`localhost` 限定だと公開 URL 経由で開けない。公開ポートはコンテナ内ポートと同じ番号。
 - 動作確認は自分で行う。`curl -s http://127.0.0.1:<コンテナ内ポート>/...` で応答を確認してから報告する。
 - 表の OpenCode 行は DevHub が開く画面なので、あなたが触ったり案内したりしない。
 
@@ -164,7 +219,20 @@ def main() -> None:
 
     config_path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
     print(f"wrote {config_path}")
-    write_agents_md(workspace)
+    # Default project + every extra project the portal provisioned (spec 13.1).
+    for project_dir in project_dirs(home):
+        ensure_git(project_dir)
+        write_agents_md(project_dir)
+
+
+def project_dirs(home: Path) -> list[Path]:
+    dirs = [home / "workspace"]
+    extra = home / "projects"
+    if extra.is_dir():
+        dirs.extend(
+            sorted(p for p in extra.iterdir() if p.is_dir() and (p / ".devhub.json").exists())
+        )
+    return dirs
 
 
 if __name__ == "__main__":

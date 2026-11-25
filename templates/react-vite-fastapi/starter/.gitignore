@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 dist/
 .devhub-initialized
+.devhub.json
+.devhub-provisioned

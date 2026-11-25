@@ -5,11 +5,8 @@ set -euo pipefail
 
 mkdir -p "$HOME/.config/opencode"
 
-# The workspace is a project: keep it a git repository with a commit identity so
-# the agent can commit without git asking who it is.
-if [ ! -d "$HOME/workspace/.git" ]; then
-  git init -q --initial-branch=main "$HOME/workspace" || true
-fi
+# Commit identity so the agent can commit without git asking who it is.
+# (git init for each project directory happens in configure.py.)
 if [ -z "$(git config --global user.name || true)" ] || [ -z "$(git config --global user.email || true)" ]; then
   git config --global user.name "${DEVHUB_USERNAME:-dev}"
   git config --global user.email "${DEVHUB_USERNAME:-dev}@devhub.local"
