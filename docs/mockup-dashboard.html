@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ダッシュボード UI モックアップ · DevHub</title>
+<style>
+:root{
+  --bg:#f5f7f8; --card:#ffffff; --ink:#14202b; --muted:#61707d; --line:#e2e8ec;
+  --accent:#0f766e; --accent-strong:#115e59; --danger:#b42318;
+  --ok-bg:#e7f6f1; --ok-ink:#0f6b52; --warn-bg:#fdf3d8; --warn-ink:#8a5a00;
+  --shadow:0 1px 2px rgb(16 32 45 / 5%), 0 12px 28px rgb(16 32 45 / 6%);
+  --mono:ui-monospace,"Cascadia Code","Source Code Pro",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font-family:system-ui,-apple-system,"Segoe UI",Meiryo,sans-serif;font-size:14px;line-height:1.55}
+.wrap{max-width:1100px;margin:0 auto;padding:18px 20px 40px}
+a{color:var(--accent);text-decoration:none}
+code{font-family:var(--mono);font-size:.92em}
+
+/* ヘッダー */
+.topbar{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.topbar h1{font-size:19px;margin:0}
+.topbar .spacer{flex:1}
+.badge{display:inline-block;border-radius:999px;padding:3px 12px;font-size:12px;
+  border:1px solid var(--line);color:var(--muted);background:var(--card)}
+.badge.ok{background:var(--ok-bg);border-color:transparent;color:var(--ok-ink)}
+.badge.warn{background:var(--warn-bg);border-color:transparent;color:var(--warn-ink)}
+.help-btn{border:1px solid var(--accent);background:var(--card);color:var(--accent);
+  border-radius:999px;padding:5px 14px;font-size:13px;cursor:pointer}
+.help-btn:hover{background:var(--accent);color:#fff}
+
+/* ヘルプドロワー(? で開閉) */
+#help{display:none;margin:0 0 16px;border:1px dashed var(--accent);border-radius:10px;
+  background:var(--card);padding:14px 18px;box-shadow:var(--shadow)}
+#help.open{display:grid;grid-template-columns:1fr 1.2fr;gap:24px}
+#help h2{font-size:14px;margin:0 0 8px}
+#help dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:4px 14px;font-size:13px}
+#help dt{color:var(--muted)}
+#help dd{margin:0}
+#help ol{margin:0;padding-left:20px;font-size:13px}
+#help .notes{grid-column:1/-1;border-top:1px solid var(--line);padding-top:10px}
+#help .notes ul{margin:0;padding-left:20px;font-size:12.5px;color:var(--muted)}
+#help .close{float:right;border:0;background:none;color:var(--muted);cursor:pointer;font-size:15px}
+
+/* 全幅ブロック */
+.block{background:var(--card);border:1px solid var(--line);border-radius:10px;
+  box-shadow:var(--shadow);padding:16px 18px;margin-bottom:14px}
+.block h2{font-size:15px;margin:0 0 2px}
+.meta{display:flex;flex-wrap:wrap;gap:4px 22px;color:var(--muted);font-size:12.5px;margin:12px 0 0}
+.meta b{color:var(--ink);font-weight:600}
+
+/* ボタン */
+.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+button,.button{border-radius:6px;padding:8px 16px;font-size:13.5px;cursor:pointer;
+  border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button.primary,.button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover,.button.primary:hover{background:var(--accent-strong)}
+button.danger{color:var(--danger);border-color:#ecc4c0}
+button.small{padding:5px 10px;font-size:12.5px}
+button.small.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.small.primary:hover{background:var(--accent-strong)}
+
+/* プロジェクト追加フォーム */
+.addform{display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end}
+.addform label{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--muted)}
+.addform input,.addform select{border:1px solid var(--line);border-radius:5px;
+  padding:8px 10px;font-size:13.5px;background:#fff;color:var(--ink);min-width:150px}
+
+/* プロジェクト表 */
+table{width:100%;border-collapse:collapse}
+th{font-size:11.5px;color:var(--muted);text-align:left;font-weight:600;
+  padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top;font-size:13px}
+tr:last-child td{border-bottom:0}
+tr.archived{opacity:.55}
+.pname{font-weight:700}
+.pslug{display:block;color:var(--muted);font-family:var(--mono);font-size:11.5px}
+.tag{display:inline-block;border:1px solid var(--line);border-radius:999px;
+  padding:1px 8px;font-size:10.5px;color:var(--muted);margin-left:6px;vertical-align:1px}
+.dir{font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+.port{display:block;font-family:var(--mono);font-size:12px;margin-bottom:3px}
+.port .badge{margin-left:6px;padding:1px 8px;font-size:10.5px}
+.usage{font-variant-numeric:tabular-nums}
+.usage.live{color:var(--ok-ink)}
+.row-actions{display:flex;gap:8px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="topbar">
+    <h1>DevHub</h1>
+    <span class="badge ok">利用可能</span>
+    <span class="spacer"></span>
+    <button class="help-btn" onclick="document.getElementById('help').classList.toggle('open')">ヘルプ(モデル・使い方)</button>
+  </header>
+
+  <section id="help">
+    <div>
+      <button class="close" onclick="document.getElementById('help').classList.remove('open')">×</button>
+      <h2>モデル</h2>
+      <dl>
+        <dt>モデルID</dt><dd><code>coder</code></dd>
+        <dt>表示名</dt><dd>Local LLM</dd>
+        <dt>接続先</dt><dd><code>http://192.168.0.63:8081/v1</code></dd>
+        <dt>コンテキスト</dt><dd>32768 tokens</dd>
+      </dl>
+    </div>
+    <div>
+      <h2>使い方</h2>
+      <ol>
+        <li>「OpenCode を開く」は OpenCode を別タブで開く。このタブはダッシュボードに残る。</li>
+        <li>プロジェクト行の「OpenCode」で、そのアプリ専用のセッションが開く。</li>
+        <li>開発サーバーは <code>make api</code> / <code>make web</code> などで起動(ポートは自動割り当て)。</li>
+        <li>プレビュー URL で動作確認。データは <code>/home/dev</code> に残る。</li>
+        <li>60分間アイドルだと自動停止する。</li>
+      </ol>
+    </div>
+    <div class="notes">
+      <h2>補足</h2>
+      <ul>
+        <li>OpenCode はコンテナ内で1つだけ動く。プロジェクト行の OpenCode は、そのディレクトリをルートにしたセッションへ引き継ぐ。</li>
+        <li>プロジェクトは同じコンテナ内に並行して動く。ディレクトリ・ポート・git リポジトリはプロジェクトごとに分離される。</li>
+        <li>ポートとディレクトリはプロジェクト作成直後に付与される。</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ブロック1: コンテナ -->
+  <section class="block">
+    <h2>コンテナ <code>devhub-ws-admin</code></h2>
+    <div class="actions">
+      <a class="button primary" href="#">OpenCode を開く</a>
+      <button>再起動</button>
+      <button class="danger">停止</button>
+    </div>
+    <div class="meta">
+      <span>OpenCode <b><code>http://192.168.0.63:30000</code></b></span>
+      <span>ポート <b>30000〜30009</b></span>
+      <span>同時起動 <b>1 / 8</b></span>
+      <span>volume <b><code>devhub-home-admin → /home/dev</code></b></span>
+    </div>
+  </section>
+
+  <!-- ブロック2: プロジェクト追加(一覧の一番上) -->
+  <section class="block">
+    <h2>プロジェクトを追加</h2>
+    <form class="addform" onsubmit="return false">
+      <label>名前<input placeholder="例: 家計簿アプリ"></label>
+      <label>スラッグ(ディレクトリ名)<input placeholder="kakeibo" style="font-family:var(--mono)"></label>
+      <label>テンプレート
+        <select>
+          <option>FastAPI starter — 軽量 API</option>
+          <option>React + Vite + FastAPI</option>
+          <option>Next.js App Router</option>
+        </select>
+      </label>
+      <button class="primary">プロジェクト作成</button>
+    </form>
+  </section>
+
+  <!-- ブロック3: プロジェクト一覧(表) -->
+  <section class="block" style="padding:6px 10px">
+    <table>
+      <thead>
+        <tr>
+          <th>プロジェクト</th><th>テンプレート</th><th>ディレクトリ</th>
+          <th>プレビュー</th><th>24h稼働</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="pname">admin</span><span class="tag">デフォルト</span><span class="pslug">default</span></td>
+          <td>react-vite-fastapi</td>
+          <td class="dir">/home/dev/workspace</td>
+          <td>
+            <span class="port">Web <a href="http://192.168.0.63:30001">192.168.0.63:30001</a> <span class="badge">待受なし</span></span>
+            <span class="port">API <a href="http://192.168.0.63:30002">192.168.0.63:30002</a> <span class="badge">待受なし</span></span>
+          </td>
+          <td class="usage">0%</td>
+          <td><div class="row-actions"><button class="small primary">OpenCode</button></div></td>
+        </tr>
+        <tr>
+          <td><span class="pname">kakeibo</span><span class="pslug">kakeibo</span></td>
+          <td>fastapi</td>
+          <td class="dir">/home/dev/projects/kakeibo</td>
+          <td>
+            <span class="port">API <a href="http://192.168.0.63:30003">192.168.0.63:30003</a> <span class="badge ok">公開中</span></span>
+          </td>
+          <td class="usage live">96%</td>
+          <td><div class="row-actions"><button class="small primary">OpenCode</button><button class="small">アーカイブ</button><button class="small danger">削除</button></div></td>
+        </tr>
+        <tr class="archived">
+          <td><span class="pname">old-app</span><span class="tag">アーカイブ済み</span><span class="pslug">old-app</span></td>
+          <td>nextjs</td>
+          <td class="dir">/home/dev/projects/old-app</td>
+          <td><span class="port" style="color:var(--muted)">ポート帯を返却</span></td>
+          <td class="usage">—</td>
+          <td><div class="row-actions"><button class="small">復元</button><button class="small danger">削除</button></div></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+</div>
+</body>
+</html>

@@ -217,6 +217,41 @@ label.checkbox input { margin: 0; width: auto; }
 .steps { color: #33434f; margin: 0; padding-left: 20px; }
 .steps li { margin-bottom: 6px; }
 
+/* ダッシュボードのヘルプドロワー(ヘルプボタンで開閉) */
+.help {
+  border: 1px dashed var(--accent);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  display: none;
+  gap: 8px 24px;
+  grid-template-columns: 1fr 1.2fr;
+  margin-bottom: 18px;
+  padding: 18px 22px;
+  position: relative;
+  background: var(--card);
+}
+.help.open { display: grid; }
+.help h2 { margin-bottom: 8px; }
+.help .meta { margin: 0; }
+.help .notes {
+  border-top: 1px solid var(--line);
+  grid-column: 1 / -1;
+  margin-top: 10px;
+  padding-top: 12px;
+}
+.help .notes ul { color: var(--muted); font-size: 13px; margin: 0; padding-left: 20px; }
+.help-close {
+  background: none;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 16px;
+  padding: 0 4px;
+  position: absolute;
+  right: 14px;
+  top: 10px;
+}
+
 .table-wrap { overflow-x: auto; }
 table { border-collapse: collapse; font-size: 13.5px; width: 100%; }
 th {
@@ -232,6 +267,25 @@ td { border-bottom: 1px solid #eef2f4; padding: 10px; vertical-align: top; }
 tr:last-child td { border-bottom: 0; }
 .actions-cell { min-width: 300px; }
 .actions-cell form, .actions-cell details { display: inline-block; margin: 0 4px 4px 0; }
+
+/* ダッシュボードのプロジェクト表 */
+.table-card { padding: 8px 14px 12px; }
+tr.archived { opacity: .55; }
+.pname { font-weight: 700; }
+.pslug {
+  color: var(--muted);
+  display: block;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px;
+}
+td.dir { color: var(--muted); font-size: 12.5px; }
+.port { margin-bottom: 8px; }
+.port:last-child { margin-bottom: 0; }
+.port .badge { margin-left: 6px; }
+.usage { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.usage.live { color: var(--ok-ink); font-weight: 600; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.row-actions form.inline { display: inline-block; }
 
 .pop { position: relative; }
 .pop summary { cursor: pointer; list-style: none; }
