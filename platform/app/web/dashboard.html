@@ -36,6 +36,7 @@
       <li>OpenCode はコンテナ内で1つだけ動く。プロジェクト行の OpenCode は、そのディレクトリをルートにしたセッションへ引き継ぐ。</li>
       <li>プロジェクトは同じコンテナ内に並行して動く。ディレクトリ・ポート・git リポジトリはプロジェクトごとに分離される。</li>
       <li>ポートとディレクトリはプロジェクト作成直後に付与される。</li>
+      <li>「書き出し」でプロジェクト一式(tar.gz)をダウンロードできる。「バックアップから復元」で新しいプロジェクトとして戻す(上書きではない)。</li>
     </ul>
   </div>
 </section>
@@ -95,6 +96,35 @@
     </div>
     <div class="actions">
       <button type="submit" class="primary">プロジェクト作成</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>バックアップから復元</h2>
+  <form method="post" action="/projects/import" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="form-grid">
+      <label class="span-2">書き出しファイル(tar.gz・200 MiB まで)
+        <input type="file" name="file" accept=".tar.gz,.tgz,application/gzip" required>
+      </label>
+      <label>名前
+        <input name="name" placeholder="例: 家計簿アプリ(復元)">
+      </label>
+      <label>スラッグ(新しいディレクトリ名)
+        <input name="slug" placeholder="例: kakeibo-restored" pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" required>
+      </label>
+      <label class="span-2">テンプレート
+        <select name="template_id">
+          {% for tid, tpl in templates_map.items() %}
+          <option value="{{ tid }}">{{ tpl.name }} — {{ tpl.description }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+    <div class="actions">
+      <button type="submit" class="primary">復元</button>
+      <span class="hint">既存プロジェクトへの上書きではなく、新しいプロジェクトとして作成します。コンテナの起動中のみ。</span>
     </div>
   </form>
 </section>
@@ -175,6 +205,7 @@
                   <button type="submit" class="ghost danger small-btn">削除</button>
                 </form>
               {% endif %}
+              <a class="button ghost small-btn" href="/projects/{{ card.project.id }}/export">書き出し</a>
             </div>
           </td>
         </tr>

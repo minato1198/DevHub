@@ -13,9 +13,11 @@ import logging
 import re
 import shlex
 import socket
+import tarfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path, PurePosixPath
 
 import docker
 from docker.errors import APIError, DockerException, NotFound
@@ -41,6 +43,10 @@ SESSION_TITLE = "DevHub"
 # carrying a different (or missing) value is stale: it was built from an older
 # template image or older LLM settings, so it is recreated on the next start.
 CONFIG_LABEL = "devhub.config"
+# Project export/import (spec 01): upload cap and the scratch dir the payload
+# is staged in inside the container.
+IMPORT_MAX_BYTES = 200 * 1024 * 1024
+IMPORT_TMP = "/tmp/devhub-import"
 
 
 class WorkspaceError(RuntimeError):
@@ -505,6 +511,119 @@ class DockerManager:
             )
         except (NotFound, APIError, DockerException) as exc:
             log.warning("could not remove %s: %s", directory, exc)
+
+    # ------------------------------------------------------- export / import
+
+    def export_archive(self, ws, project):
+        """Return a generator of `tar czf -` bytes for the project directory (spec 01).
+
+        The container lookup and exec creation happen eagerly so a stopped
+        container or bad path fails before the portal starts streaming a reply.
+        demux keeps stderr warnings out of the archive.
+        """
+        directory = shlex.quote(self.project_directory(project))
+        container = self.client.containers.get(ws["container_name"])
+        try:
+            exec_id = self.client.api.exec_create(
+                container.id, ["bash", "-lc", f"tar czf - -C {directory} ."], user="dev"
+            )["Id"]
+        except (APIError, DockerException) as exc:
+            raise WorkspaceError(f"could not start export: {exc}") from exc
+        return self._stream_export(exec_id, project)
+
+    def _stream_export(self, exec_id: str, project):
+        try:
+            for stdout, _stderr in self.client.api.exec_start(exec_id, stream=True, demux=True):
+                if stdout:
+                    yield stdout
+        except (APIError, DockerException) as exc:
+            log.warning("export stream for %s failed: %s", project["slug"], exc)
+            raise
+        info = self.client.api.exec_inspect(exec_id)
+        if info.get("ExitCode"):
+            log.warning(
+                "export tar for %s exited %s", project["slug"], info.get("ExitCode")
+            )
+
+    def import_archive(self, ws, project, host_path) -> None:
+        """Validate and extract an uploaded tar.gz into the project directory (spec 01).
+
+        The upload is wrapped in a single-member tar so the daemon can only
+        ever create the payload file itself; the archive's own entries are
+        listed and rejected if unsafe before anything is extracted.
+        """
+        container = self.client.containers.get(ws["container_name"])
+        payload_name = "payload.tar.gz"
+        payload = f"{IMPORT_TMP}/{payload_name}"
+        wrapper_path = f"{host_path}.wrapper.tar"
+        try:
+            # put_archive extracts into an existing path: make the scratch dir first.
+            mkdir = container.exec_run(
+                ["bash", "-lc", f"mkdir -p {shlex.quote(IMPORT_TMP)}"], user="dev", demux=False
+            )
+            if mkdir.exit_code != 0:
+                raise WorkspaceError("could not prepare the import scratch directory")
+            with tarfile.open(wrapper_path, "w") as wrapper:
+                wrapper.add(str(host_path), arcname=payload_name)
+            try:
+                with open(wrapper_path, "rb") as handle:
+                    self.client.api.put_archive(container.id, IMPORT_TMP, handle)
+            except (APIError, DockerException) as exc:
+                raise WorkspaceError(f"could not stage the upload: {exc}") from exc
+
+            listing = self._exec_text(container, ["bash", "-lc", f"tar tzvf {payload}"])
+            self._validate_tar_listing(listing)
+
+            directory = shlex.quote(self.project_directory(project))
+            result = container.exec_run(
+                ["bash", "-lc", f"tar xzf {payload} -C {directory}"],
+                user="dev",
+                demux=True,
+            )
+            if result.exit_code != 0:
+                stderr = result.output[1] if isinstance(result.output, tuple) and len(result.output) > 1 else b""
+                raise WorkspaceError(
+                    f"could not extract the archive: {(stderr or b'').decode('utf-8', 'replace')[:300]}"
+                )
+        finally:
+            try:
+                container.exec_run(
+                    ["bash", "-lc", f"rm -rf {shlex.quote(IMPORT_TMP)}"], user="dev", demux=False
+                )
+            except (NotFound, APIError, DockerException):
+                pass
+            Path(wrapper_path).unlink(missing_ok=True)
+
+    def _exec_text(self, container, command: list[str]) -> str:
+        result = container.exec_run(command, user="dev", demux=False)
+        output = (result.output or b"").decode("utf-8", "replace")
+        if result.exit_code != 0:
+            raise WorkspaceError(
+                f"archive is not a readable tar.gz: {output.strip()[:300] or f'exit {result.exit_code}'}"
+            )
+        return output
+
+    def _validate_tar_listing(self, listing: str) -> None:
+        """Reject archives that could escape the project directory.
+
+        `tar tzvf` lines are `mode owner/size date time name...`; only plain
+        files and directories are accepted — no symlinks, hardlinks, devices,
+        absolute paths or `..` segments.
+        """
+        lines = [line for line in listing.splitlines() if line.strip()]
+        if not lines:
+            raise WorkspaceError("the archive is empty")
+        if len(lines) > 20000:
+            raise WorkspaceError(f"too many entries in the archive ({len(lines)})")
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 6:
+                raise WorkspaceError(f"unreadable tar listing: {line[:100]}")
+            mode, name = fields[0], " ".join(fields[5:])
+            if not mode or mode[0] not in "-d":
+                raise WorkspaceError(f"unsupported entry type in the archive: {line[:100]}")
+            if name.startswith("/") or ".." in PurePosixPath(name).parts:
+                raise WorkspaceError(f"unsafe path in the archive: {name[:120]}")
 
     # ------------------------------------------------------------------ probes
 

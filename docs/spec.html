@@ -196,6 +196,7 @@ footer .wrap{display:block;padding-bottom:0}
     <li class="sub"><a href="#s13-7">13.7 データベース</a></li>
     <li class="sub"><a href="#s13-8">13.8 段階導入</a></li>
     <li class="sub"><a href="#s13-9">13.9 制約</a></li>
+    <li class="sub"><a href="#s13-10">13.10 バックアップ書き出し・復元</a></li>
   </ol>
 </nav>
 
@@ -972,6 +973,15 @@ CREATE TABLE preview_probes (
     <li>ポートを <code>--port</code> で受け取れないアプリは同居できない。</li>
     <li><code>WORKSPACE_SLOT_STRIDE</code> を変えると全ユーザーのポート帯が変わる。移行時は注意。</li>
     <li><code>default</code> プロジェクトはアーカイブ・削除できない (画面と管理一覧が default を経由してユーザーを解決するため)。他のプロジェクトはアーカイブするとポート帯を返す。</li>
+  </ul>
+
+  <h3 id="s13-10"><span class="n">13.10</span>バックアップ書き出し・復元</h3>
+  <ul>
+    <li>書き出し: ダッシュボードの「書き出し」でプロジェクトディレクトリ一式 (<code>tar.gz</code>、<code>&lt;slug&gt;-YYYYMMDD.tar.gz</code>) をダウンロードする。コンテナ内で <code>tar czf - ./projects/&lt;dir&gt;</code> を exec し、ストリームをそのままレスポンスにする (<code>.devhub.json</code>・<code>AGENTS.md</code> も含む)。</li>
+    <li>復元: 「バックアップから復元」で tar.gz をアップロードすると、既存プロジェクトへの上書きではなく新しいプロジェクトとして作成する。スラッグ・名前・テンプレートはアップロード時に選ぶ。</li>
+    <li>復元の手順: アップロードはポータルコンテナの <code>/tmp</code> にスパールし (drvfs の <code>/data</code> は書き込み直後の再読み込みが信用できない)、単一メンバーの tar に包んで <code>put_archive</code> でワークスペースコンテナの <code>/tmp/devhub-import</code> に置く。まず <code>tar tzvf</code> で一覧を検証し、<code>..</code>・絶対パス・ symlink 等の危険エントリーを拒否してから <code>tar xzf</code> で展開する。検証失敗時はプロジェクト行・ディレクトリをロールバックする。</li>
+    <li>復元後はポータル側で <code>.devhub.json</code>・<code>AGENTS.md</code> を書き直し (このポータルのポート割当に合わせる)、<code>configure.py</code> を再実行する。</li>
+    <li>上限 200 MiB。書き出し・復元ともコンテナの起動中だけ。</li>
   </ul>
 </section>
 

@@ -9,21 +9,25 @@ import ipaddress
 import logging
 import re
 import secrets
+import shutil
 import sqlite3
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from docker.errors import DockerException, NotFound
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import auth, db
 from .config import settings as cfg
 from .docker_manager import (
+    IMPORT_MAX_BYTES,
     SESSION_COOKIE_MAX_AGE,
     SESSION_TITLE,
     WORKSPACE_DIR,
@@ -662,6 +666,131 @@ def project_delete(request: Request, project_id: int, csrf: str = Form("")):
         return render(request, "error.html", title="削除できません", detail=str(exc), back="/")
     db.audit(user["username"], "delete_project", project["slug"])
     return RedirectResponse("/?msg=プロジェクトを削除しました", status_code=303)
+
+
+@app.get("/projects/{project_id}/export")
+def project_export(request: Request, project_id: int):
+    """Stream the project directory as tar.gz (spec 01). Read-only, running only."""
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    workspace = db.get_default_project(int(project["user_id"]))
+    if not workspace or manager(request).status(workspace) != "running":
+        return render(
+            request,
+            "error.html",
+            title="書き出せません",
+            detail="プロジェクトの書き出しはコンテナの起動中だけです。",
+            back="/",
+        )
+    try:
+        stream = manager(request).export_archive(workspace, project)
+    except (WorkspaceError, NotFound, DockerException) as exc:
+        log.exception("export failed for %s", project["slug"])
+        return render(request, "error.html", title="書き出しに失敗しました", detail=str(exc)[:800], back="/")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    filename = f"{project['slug']}-{stamp}.tar.gz"
+    db.audit(user["username"], "export_project", project["slug"])
+    return StreamingResponse(
+        stream,
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/projects/import")
+def project_import(
+    request: Request,
+    file: UploadFile = File(None),
+    name: str = Form(""),
+    slug: str = Form(""),
+    template_id: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Create a new project from an uploaded tar.gz (spec 01).
+
+    Never overwrites an existing project: the slug is validated and allocated
+    like any other create. A failed extraction rolls the project back.
+    """
+    check_csrf(request, csrf)
+    user = require_user(request)
+    slug = slug.strip().lower()
+    name = name.strip() or slug
+    if slug == "default" or not db.valid_slug(slug):
+        return render(
+            request,
+            "error.html",
+            title="プロジェクト名が不正です",
+            detail="スラッグは3〜32文字の小文字英数字とハイフン(先頭と末尾は英数字)。`default` は予約済みです。",
+            back="/",
+        )
+    if template_id not in request.app.state.templates_map:
+        raise HTTPException(status_code=400, detail="unknown template")
+    if file is None:
+        return render(request, "error.html", title="復元できません", detail="tar.gz ファイルを選択してください。", back="/")
+    workspace = db.get_default_project(user["id"])
+    if not workspace or manager(request).status(workspace) != "running":
+        return render(
+            request,
+            "error.html",
+            title="復元できません",
+            detail="復元はコンテナの起動中だけです。先にワークスペースを起動してください。",
+            back="/",
+        )
+
+    token = secrets.token_hex(8)
+    # Scratch must stay on the portal's local fs: /data is a Windows bind
+    # mount (drvfs), and a file written there is not reliably readable by a
+    # second open in the same request — tarfile saw a 0-byte member.
+    tmpdir = tempfile.mkdtemp(prefix="devhub-import-")
+    spool = Path(tmpdir) / f"{token}.tar.gz"
+    size = 0
+    try:
+        with spool.open("wb") as out:
+            while chunk := file.file.read(1 << 20):
+                size += len(chunk)
+                if size > IMPORT_MAX_BYTES:
+                    return render(
+                        request,
+                        "error.html",
+                        title="復元できません",
+                        detail=f"アップロードは {IMPORT_MAX_BYTES // (1024 * 1024)} MiB までです。",
+                        back="/",
+                    )
+                out.write(chunk)
+        if size == 0:
+            return render(request, "error.html", title="復元できません", detail="空のファイルです。", back="/")
+        try:
+            project_id = db.create_project(
+                user["id"],
+                slug,
+                name,
+                template_id,
+                port_count=preview_span(request.app.state.templates_map[template_id]),
+            )
+        except sqlite3.IntegrityError:
+            return render(request, "error.html", title="作成できません", detail=f"スラッグ {slug} は既に使われています。", back="/")
+        except db.PortRangeError as exc:
+            return render(request, "error.html", title="ポートを確保できません", detail=str(exc), back="/")
+
+        project = db.get_project(project_id)
+        docker_manager = manager(request)
+        try:
+            docker_manager.provision_project(workspace, project)
+            docker_manager.import_archive(workspace, project, spool)
+            # The archive may carry an old .devhub.json: rewrite portal-owned
+            # files so ports and AGENTS.md match this portal's allocation.
+            docker_manager.provision_project(workspace, project)
+            docker_manager.run_configure(workspace)
+        except WorkspaceError as exc:
+            log.warning("import failed for %s: %s", slug, exc)
+            docker_manager.remove_project_directory(workspace, project)
+            db.delete_project_row(project_id)
+            return render(request, "error.html", title="復元に失敗しました", detail=str(exc)[:800], back="/")
+        db.audit(user["username"], "import_project", slug)
+        return RedirectResponse(f"/?msg=プロジェクト {slug} を復元しました", status_code=303)
+    finally:
+        spool.unlink(missing_ok=True)
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # ------------------------------------------------------------------------ admin
