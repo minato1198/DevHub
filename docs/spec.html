@@ -198,6 +198,7 @@ footer .wrap{display:block;padding-bottom:0}
     <li class="sub"><a href="#s13-9">13.9 制約</a></li>
     <li class="sub"><a href="#s13-10">13.10 バックアップ書き出し・復元</a></li>
     <li class="sub"><a href="#s13-11">13.11 git 状態表示とバンドルアーカイブ</a></li>
+    <li class="sub"><a href="#s13-12">13.12 監査ログ UI と Webhook 通知</a></li>
   </ol>
 </nav>
 
@@ -997,6 +998,17 @@ CREATE TABLE preview_probes (
     <li><code>GET /projects/{id}/bundle</code> でダウンロードできる。どこでも <code>git clone &lt;file&gt;.bundle</code> で全履歴を復元できる。コミットがまだ無いリポジトリはバンドルしない。</li>
     <li>復元フォームは <code>.bundle</code> も受け取る: マジック (<code># v2 git bundle</code>) を検証し、同じ <code>/tmp/devhub-import</code> 経由でコンテナ内に置き、<code>git clone</code> でプロジェクトディレクトリを作成する (コミット履歴込み)。その後 <code>.devhub.json</code>・<code>AGENTS.md</code> の書き直しと <code>configure.py</code> 再実行は tar.gz 復元と同じ。</li>
     <li>プロジェクト削除 (<code>delete_project_row</code>) は <code>bundle_path</code> のファイルと <code>/data/bundles/&lt;id&gt;/</code> ディレクトリも削除する。</li>
+  </ul>
+</section>
+
+<section class="block">
+  <h3 id="s13-12"><span class="n">13.12</span>監査ログ UI と Webhook 通知</h3>
+  <ul>
+    <li><code>GET /admin/audit</code> (管理者専用・ナビ「監査」): <code>audit</code> 表を新しい順に表示する。フィルタ <code>?actor=</code> (セレクト)・<code>?action=</code> (セレクト)・<code>?q=</code> (detail の LIKE 検索、<code>%</code> <code>_</code> はエスケープ)。ページングは keyset 方式で <code>?before=&lt;id&gt;</code> (200 件 + 1 件取得で「古いログへ」リンクを出す)。オフセットページングと違い書き込み中でも重複・欠落しない。</li>
+    <li>Webhook 通知: 設定 <code>notify_webhook_url</code> (空で無効) と <code>notify_events</code> (<code>idle_stop</code> / <code>start_blocked</code> / <code>probe_down</code> のカンマ区切り、チェックボックス UI)。60 秒周期の <code>_notify_pass</code> が <code>{"text": ...}</code> を JSON POST する (タイムアウト 5 秒)。</li>
+    <li>送信の重複防止: <code>notify_sent(key TEXT PRIMARY KEY)</code> 表。<code>audit:&lt;audit_id&gt;</code> と <code>probe:&lt;project&gt;:&lt;port&gt;:&lt;stamp&gt;</code> で管理し、送信成功時のみ記録するため送信失敗は次の周期で再試行される。監査イベントは直近 90 秒、プローブ転落は直近 150 秒の窓だけを見る (古い転落の再通知防止)。</li>
+    <li><code>probe_down</code> は up→down への転落のみ通知する (直近 2 回のプローブ比較)。停止中コンテナの down は「ユーザーが止めた」であって異常ではないため、稼働中ワークスペースのポートだけ通知し、アーカイブ済み・停止中はキーを記録してスキップする。</li>
+    <li>Webhook URL は API キーを内包しうるため監査ログにもログにも記録しない (失敗は例外情報のみ log warning)。</li>
   </ul>
 </section>
 

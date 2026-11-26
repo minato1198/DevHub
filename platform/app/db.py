@@ -85,6 +85,10 @@ CREATE TABLE IF NOT EXISTS audit (
     action    TEXT NOT NULL,
     detail    TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS notify_sent (
+    key      TEXT PRIMARY KEY,          -- audit:<id> or probe:<project>:<port>:<stamp>
+    sent_at  TEXT NOT NULL
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -102,6 +106,8 @@ DEFAULT_SETTINGS = {
     "llm_reasoning": cfg.LLM_REASONING,
     "llm_vision": cfg.LLM_VISION,
     "llm_local_only": cfg.LLM_LOCAL_ONLY,
+    "notify_webhook_url": "",
+    "notify_events": "idle_stop,start_blocked,probe_down",
 }
 
 
@@ -747,3 +753,99 @@ def _audit(conn: sqlite3.Connection, actor: str, action: str, detail: str) -> No
 def audit(actor: str, action: str, detail: str = "") -> None:
     with connect() as conn:
         _audit(conn, actor, action, detail)
+
+
+# ------------------------------------------------------------------ audit view
+
+
+def list_audit(
+    actor: str | None = None,
+    action: str | None = None,
+    q: str | None = None,
+    before: int | None = None,
+    limit: int = 200,
+) -> list[sqlite3.Row]:
+    """Newest audit rows first; fetch limit+1 so the caller can page (spec 04)."""
+    where: list[str] = []
+    params: list = []
+    if actor:
+        where.append("actor = ?")
+        params.append(actor)
+    if action:
+        where.append("action = ?")
+        params.append(action)
+    if q:
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("detail LIKE ? ESCAPE '\\'")
+        params.append(f"%{escaped}%")
+    if before:
+        where.append("id < ?")
+        params.append(int(before))
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    with connect() as conn:
+        return conn.execute(
+            f"SELECT * FROM audit {clause} ORDER BY id DESC LIMIT ?",
+            params + [limit + 1],
+        ).fetchall()
+
+
+def audit_filter_values() -> tuple[list[str], list[str]]:
+    """Distinct actors and actions for the audit page filter selects."""
+    with connect() as conn:
+        actors = [r[0] for r in conn.execute("SELECT DISTINCT actor FROM audit ORDER BY actor")]
+        actions = [r[0] for r in conn.execute("SELECT DISTINCT action FROM audit ORDER BY action")]
+    return actors, actions
+
+
+def recent_audit(actions: list[str], since_seconds: int = 90) -> list[sqlite3.Row]:
+    """Audit rows with these actions written in the last window (for notify)."""
+    if not actions:
+        return []
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=since_seconds)).isoformat()
+    marks = ",".join("?" for _ in actions)
+    with connect() as conn:
+        return conn.execute(
+            f"SELECT * FROM audit WHERE action IN ({marks}) AND created_at >= ? ORDER BY id",
+            actions + [cutoff],
+        ).fetchall()
+
+
+# ------------------------------------------------------------------- notify
+
+
+def was_notified(key: str) -> bool:
+    with connect() as conn:
+        return conn.execute("SELECT 1 FROM notify_sent WHERE key = ?", (key,)).fetchone() is not None
+
+
+def mark_notified(key: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO notify_sent(key, sent_at) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
+            (key, now_iso()),
+        )
+
+
+def probe_flaps(since_seconds: int = 150) -> list[tuple[int, int, str]]:
+    """Preview ports that flipped up->down within the window (spec 04).
+
+    Returns (project_id, port, checked_at) for the down probe that directly
+    follows an up probe.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=since_seconds)).isoformat()
+    with connect() as conn:
+        pairs = conn.execute(
+            "SELECT DISTINCT project_id, port FROM preview_probes WHERE checked_at >= ?",
+            (cutoff,),
+        ).fetchall()
+        flaps: list[tuple[int, int, str]] = []
+        for pair in pairs:
+            rows = conn.execute(
+                """SELECT ok, checked_at FROM preview_probes
+                   WHERE project_id = ? AND port = ?
+                   ORDER BY checked_at DESC, id DESC LIMIT 2""",
+                (pair["project_id"], pair["port"]),
+            ).fetchall()
+            if len(rows) == 2 and not rows[0]["ok"] and rows[1]["ok"]:
+                flaps.append((int(pair["project_id"]), int(pair["port"]), rows[0]["checked_at"]))
+        return flaps

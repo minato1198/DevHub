@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import re
 import secrets
@@ -13,6 +14,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import urllib.request
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1061,6 +1063,38 @@ def admin_delete_user(
     return RedirectResponse("/admin/users?msg=ユーザーを削除しました", status_code=303)
 
 
+@app.get("/admin/audit", response_class=HTMLResponse)
+def admin_audit(
+    request: Request,
+    actor: str = "",
+    action: str = "",
+    q: str = "",
+    before: int = 0,
+):
+    """Audit log browser: filters + keyset pagination (spec 04)."""
+    require_admin(request)
+    rows = db.list_audit(
+        actor=actor.strip() or None,
+        action=action.strip() or None,
+        q=q.strip() or None,
+        before=before or None,
+    )
+    has_next = len(rows) > 200
+    rows = rows[:200]
+    actors, actions = db.audit_filter_values()
+    return render(
+        request,
+        "admin_audit.html",
+        rows=rows,
+        has_next=has_next,
+        actors=actors,
+        actions=actions,
+        f_actor=actor,
+        f_action=action,
+        f_q=q,
+    )
+
+
 @app.get("/admin/settings", response_class=HTMLResponse)
 def admin_settings(request: Request):
     require_admin(request)
@@ -1084,6 +1118,8 @@ def admin_save_settings(
     llm_reasoning: str = Form("false"),
     llm_vision: str = Form("false"),
     llm_local_only: str = Form("true"),
+    notify_webhook_url: str = Form(""),
+    notify_events: str = Form(""),
     restart_running: str = Form(""),
     csrf: str = Form(""),
 ):
@@ -1121,6 +1157,10 @@ def admin_save_settings(
         "llm_reasoning": "true" if llm_reasoning in {"true", "on", "1"} else "false",
         "llm_vision": "true" if llm_vision in {"true", "on", "1"} else "false",
         "llm_local_only": "true" if llm_local_only in {"true", "on", "1"} else "false",
+        "notify_webhook_url": notify_webhook_url.strip(),
+        "notify_events": ",".join(
+            sorted({e.strip() for e in notify_events.split(",") if e.strip() in NOTIFY_EVENTS})
+        ),
     }
     db.save_settings(values)
     db.audit(admin["username"], "save_settings")
@@ -1226,10 +1266,81 @@ def _probe_pass(app: FastAPI) -> None:
     db.prune_probes()
 
 
+# ------------------------------------------------------------------- notify
+
+
+NOTIFY_EVENTS = {"idle_stop", "start_blocked", "probe_down"}
+
+
+def _notify(url: str, text: str) -> bool:
+    """POST {"text": ...} to the webhook. Never logs the URL (it may carry a key)."""
+    payload = json.dumps({"text": text}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        log.warning("webhook notify failed", exc_info=True)
+        return False
+
+
+def _notify_audit_text(row) -> str:
+    actor, action, detail = row["actor"], row["action"], row["detail"]
+    if action == "idle_stop":
+        return f"DevHub: {detail} をアイドル停止しました"
+    if action == "start_blocked":
+        return f"DevHub: {actor} のワークスペース起動をブロックしました（{detail}）"
+    return f"DevHub: {action} {detail}".strip()
+
+
+def _notify_pass(app: FastAPI) -> None:
+    """Send webhook notifications for audit events and probe flaps (spec 04).
+
+    Every notification is keyed in notify_sent, so a cycle that fails to send
+    simply retries next cycle and a sent one never repeats.
+    """
+    settings = db.get_settings()
+    url = settings.get("notify_webhook_url", "").strip()
+    if not url:
+        return
+    events = {e.strip() for e in settings.get("notify_events", "").split(",") if e.strip()}
+    events &= NOTIFY_EVENTS
+    if not events:
+        return
+
+    for row in db.recent_audit(sorted(events & {"idle_stop", "start_blocked"})):
+        key = f"audit:{row['id']}"
+        if db.was_notified(key):
+            continue
+        if _notify(url, _notify_audit_text(row)):
+            db.mark_notified(key)
+
+    if "probe_down" in events:
+        docker_manager: DockerManager = app.state.manager
+        running = set(docker_manager.running_workspaces())
+        containers = {int(p["user_id"]): p for p in db.list_projects() if p["slug"] == "default"}
+        for project_id, port, checked_at in db.probe_flaps():
+            key = f"probe:{project_id}:{port}:{checked_at}"
+            if db.was_notified(key):
+                continue
+            project = db.get_project(project_id)
+            if not project or project["archived_at"] is not None:
+                db.mark_notified(key)  # nothing to tell about
+                continue
+            container = containers.get(int(project["user_id"]))
+            if not container or container["container_name"] not in running:
+                db.mark_notified(key)  # down because the user stopped it: not news
+                continue
+            if _notify(url, f"DevHub: {container['username']} の {project['name']} プレビュー :{port} が down に転落しました"):
+                db.mark_notified(key)
+
+
 async def _idle_loop(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(60)
-        for pass_fn in (_idle_pass, _probe_pass):
+        for pass_fn in (_idle_pass, _probe_pass, _notify_pass):
             try:
                 await asyncio.to_thread(pass_fn, app)
             except asyncio.CancelledError:

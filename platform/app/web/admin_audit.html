@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}監査ログ · DevHub{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>監査ログ</h1>
+    <p class="muted">ポータルが記録した全イベント (新しい順・1ページ200件)。</p>
+  </div>
+</div>
+
+<section class="card">
+  <form method="get" action="/admin/audit" class="form-grid">
+    <label>actor
+      <select name="actor">
+        <option value="">すべて</option>
+        {% for a in actors %}
+        <option value="{{ a }}" {{ 'selected' if f_actor == a else '' }}>{{ a }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>action
+      <select name="action">
+        <option value="">すべて</option>
+        {% for a in actions %}
+        <option value="{{ a }}" {{ 'selected' if f_action == a else '' }}>{{ a }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>detail を検索
+      <input type="text" name="q" value="{{ f_q }}" placeholder="kakeibo">
+    </label>
+    <div class="actions">
+      <button type="submit" class="primary">絞り込む</button>
+      {% if f_actor or f_action or f_q %}<a class="button ghost" href="/admin/audit">クリア</a>{% endif %}
+    </div>
+  </form>
+</section>
+
+<section class="card table-card">
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>時刻</th><th>actor</th><th>action</th><th>detail</th></tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td class="mono">{{ row.created_at }}</td>
+          <td>{{ row.actor }}</td>
+          <td><span class="tag">{{ row.action }}</span></td>
+          <td class="muted small">{{ row.detail }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">該当するログがありません</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="actions">
+    {% if has_next and rows %}
+    <a class="button ghost"
+       href="/admin/audit?actor={{ f_actor | urlencode }}&action={{ f_action | urlencode }}&q={{ f_q | urlencode }}&before={{ rows[-1].id }}">古いログへ</a>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

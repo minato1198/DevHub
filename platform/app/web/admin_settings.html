@@ -80,6 +80,24 @@
   </section>
 
   <section class="card">
+    <h2>通知 (Webhook)</h2>
+    <div class="form-grid">
+      <label class="span-2">Webhook URL (JSON <code>{"text": ...}</code> を POST・空で無効)
+        <input type="text" name="notify_webhook_url" value="{{ settings.notify_webhook_url }}" placeholder="https://example.com/hook">
+      </label>
+      <label>通知するイベント (チェックした分だけ)
+        <span class="checks">
+          {% set chosen = settings.notify_events.split(',') %}
+          <label class="checkbox"><input type="checkbox" name="notify_events" value="idle_stop" {{ 'checked' if 'idle_stop' in chosen else '' }}> アイドル停止</label>
+          <label class="checkbox"><input type="checkbox" name="notify_events" value="start_blocked" {{ 'checked' if 'start_blocked' in chosen else '' }}> 起動ブロック</label>
+          <label class="checkbox"><input type="checkbox" name="notify_events" value="probe_down" {{ 'checked' if 'probe_down' in chosen else '' }}> プレビュー down 転落</label>
+        </span>
+      </label>
+    </div>
+    <p class="hint">チェックなしは通知しません。送信は60秒周期のバックグラウンドで、同じイベントの重複送信はしません (送信済みテーブルで管理)。URL は監査ログに記録されません。</p>
+  </section>
+
+  <section class="card">
     <h2>反映</h2>
     <label class="checkbox">
       <input type="checkbox" name="restart_running" value="1">
