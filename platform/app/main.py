@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import ipaddress
 import logging
@@ -24,6 +25,7 @@ from . import auth, db
 from .config import settings as cfg
 from .docker_manager import (
     SESSION_COOKIE_MAX_AGE,
+    SESSION_TITLE,
     WORKSPACE_DIR,
     DockerManager,
     WorkspaceError,
@@ -35,6 +37,12 @@ log = logging.getLogger("devhub.portal")
 
 BASE_DIR = Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "web"))
+
+
+def _static_version() -> str:
+    """Cache-buster for the stylesheet: changes whenever style.css changes."""
+    stat = (BASE_DIR / "static" / "style.css").stat()
+    return hashlib.sha1(f"{stat.st_mtime_ns}:{stat.st_size}".encode()).hexdigest()[:12]
 
 
 # ------------------------------------------------------------------ app lifespan
@@ -52,6 +60,7 @@ async def lifespan(app: FastAPI):
         )
     app.state.templates_map = load_templates(cfg.TEMPLATES_DIR)
     app.state.manager = DockerManager(cfg, app.state.templates_map)
+    app.state.static_version = _static_version()
     log.info("loaded %d templates from %s", len(app.state.templates_map), cfg.TEMPLATES_DIR)
     task = asyncio.create_task(_idle_loop(app))
     try:
@@ -106,6 +115,7 @@ def render(request: Request, name: str, **context):
     context.setdefault("csrf", csrf_token(request))
     context.setdefault("settings", db.get_settings())
     context.setdefault("templates_map", request.app.state.templates_map)
+    context.setdefault("static_v", getattr(request.app.state, "static_version", ""))
     context.setdefault("msg", request.query_params.get("msg", ""))
     return templates.TemplateResponse(request, name, context)
 
