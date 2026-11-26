@@ -37,6 +37,7 @@
       <li>プロジェクトは同じコンテナ内に並行して動く。ディレクトリ・ポート・git リポジトリはプロジェクトごとに分離される。</li>
       <li>ポートとディレクトリはプロジェクト作成直後に付与される。</li>
       <li>「書き出し」でプロジェクト一式(tar.gz)をダウンロードできる。「バックアップから復元」で新しいプロジェクトとして戻す(上書きではない)。</li>
+      <li>「24h稼働」列のバーは直近24時間のポートごとの観測結果(1本=1時間)。緑=応答あり・赤=応答なし・薄灰=観測なし。</li>
     </ul>
   </div>
 </section>
@@ -145,7 +146,6 @@
       <tbody>
         {% for card in projects %}
         {% set archived = card.project.archived_at is not none %}
-        {% set usages = card.previews | map(attribute='usage') | select('number') | list %}
         {% set live_any = card.previews | selectattr('live') | list | length > 0 %}
         <tr class="{{ 'archived' if archived }}">
           <td>
@@ -180,7 +180,19 @@
             {% endif %}
           </td>
           <td class="usage {{ 'live' if live_any }}">
-            {% if archived %}—{% elif usages %}{{ usages | max }}%{% else %}—{% endif %}
+            {% if archived or not card.previews %}—
+            {% else %}
+              {% for p in card.previews %}
+              <div class="spark-row">
+                {% if card.previews | length > 1 %}<span class="spark-name">{{ p.name }}</span>{% endif %}
+                <span class="spark" title="{{ p.name }} 直近24時間 (1本=1時間)">
+                  {%- for v in p.spark -%}
+                  <i class="{{ 'up' if v == 1 else ('down' if v == 0 else 'none') }}"></i>
+                  {%- endfor -%}
+                </span>
+              </div>
+              {% endfor %}
+            {% endif %}
           </td>
           <td>
             <div class="row-actions">

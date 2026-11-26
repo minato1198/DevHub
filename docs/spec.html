@@ -950,7 +950,7 @@ CREATE TABLE preview_probes (
   title       TEXT
 );</code></pre>
   <p>移行は <code>db.init()</code> の中で行う。v1 の <code>workspaces</code> 行は <code>slug='default'</code> のプロジェクトとしてコピーし、元のテーブルは <code>workspaces_v1</code> にリネームして残す (ロールバック用)。v2 からの移行では NOT NULL だったコンテナ列を NULL 化するためテーブルを作り直し、<code>default</code> 行だけ名前を残す。どちらも冪等 (該当テーブル/列がなければ何もしない)。<code>PRAGMA user_version</code> を 3 にする。</p>
-  <p><code>preview_probes</code> はポータルが60秒ごとに各プレビューポートへ GET を送った結果 (開いているか・ステータスコード・ページタイトル)。ダッシュボードの「公開中 / 待受なし」バッジと24時間の稼働率はここから計算し、48時間より古い行は削除する。</p>
+  <p><code>preview_probes</code> はポータルが60秒ごとに各プレビューポートへ GET を送った結果 (開いているか・ステータスコード・ページタイトル)。ダッシュボードの「公開中 / 待受なし」バッジと「24h稼働」列のスパークライン (1本=1時間・緑=応答あり/赤=応答なし/薄灰=観測なし、1時間のうちに1回でも応答なら緑) はここから計算し、48時間より古い行は削除する。</p>
 
   <h3 id="s13-8"><span class="n">13.8</span>段階導入</h3>
   <div class="tw">

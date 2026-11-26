@@ -210,6 +210,8 @@ def project_cards(request: Request, user) -> list[dict]:
                     "live": bool(total) and entry.get("last_checked_at") == last_ok,
                     "seen_min": _minutes_since(last_ok) if last_ok else None,
                     "title": entry.get("title"),
+                    # 24 hourly buckets, oldest first: 1 up / 0 down / -1 unobserved.
+                    "spark": db.probe_sparkline(int(project["id"]), port["port"]),
                 }
             )
         cards.append(
@@ -376,7 +378,13 @@ def workspace_status(request: Request):
                     "name": card["project"]["name"],
                     "status": card["project"]["status"],
                     "previews": [
-                        {"name": p["name"], "url": p["url"], "up": p["up"], "total": p["total"]}
+                        {
+                            "name": p["name"],
+                            "url": p["url"],
+                            "up": p["up"],
+                            "total": p["total"],
+                            "spark": p["spark"],
+                        }
                         for p in card["previews"]
                     ],
                 }

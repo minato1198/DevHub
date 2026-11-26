@@ -623,6 +623,42 @@ def probe_stats(project_id: int, hours: int = 24) -> dict[int, dict]:
     return stats
 
 
+def probe_sparkline(project_id: int, port: int, hours: int = 24, buckets: int = 24) -> list[int]:
+    """Hourly up/down history for one preview port, oldest bucket first.
+
+    1 = the port answered at least once in that hour, 0 = probed but never
+    answered, -1 = no probe recorded for that hour.
+    """
+    now = datetime.now(timezone.utc)
+    since = (now - timedelta(hours=hours)).isoformat()
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT checked_at, ok FROM preview_probes
+               WHERE project_id = ? AND port = ? AND checked_at >= ?""",
+            (project_id, port, since),
+        ).fetchall()
+    state = [-1] * buckets
+    span = hours / buckets
+    for row in rows:
+        try:
+            when = datetime.fromisoformat(row["checked_at"])
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        age = (now - when).total_seconds() / 3600.0
+        index = buckets - 1 - int(age / span)
+        if index < 0:
+            index = 0
+        elif index >= buckets:
+            continue
+        if row["ok"]:
+            state[index] = 1
+        elif state[index] != 1:
+            state[index] = 0
+    return state
+
+
 def prune_probes(hours: int = 48) -> int:
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
     with connect() as conn:

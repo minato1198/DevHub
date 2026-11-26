@@ -284,6 +284,13 @@ td.dir { color: var(--muted); font-size: 12.5px; }
 .port .badge { margin-left: 6px; }
 .usage { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .usage.live { color: var(--ok-ink); font-weight: 600; }
+.spark { display: inline-flex; align-items: flex-end; gap: 2px; }
+.spark i { background: var(--line); border-radius: 1px; height: 16px; width: 4px; }
+.spark i.up { background: var(--ok-ink); }
+.spark i.down { background: var(--danger); }
+.spark-row { align-items: center; display: flex; gap: 8px; margin-bottom: 6px; }
+.spark-row:last-child { margin-bottom: 0; }
+.spark-name { color: var(--muted); font-size: 12px; min-width: 64px; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .row-actions form.inline { display: inline-block; }
 
