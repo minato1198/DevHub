@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 import docker
 from docker.errors import APIError, DockerException, NotFound
 
+from . import db
 from .templates_repo import OPENCODE_PORT
 
 log = logging.getLogger("devhub.docker")
@@ -110,7 +111,6 @@ class DockerManager:
         host = (public_host or settings.get("public_host") or "localhost").strip().lower()
         env.update(
             {
-                "OPENCODE_PASSWORD": ws["opencode_password"],
                 "LLM_BASE_URL": settings.get("llm_base_url", ""),
                 "LLM_MODEL_ID": settings.get("llm_model_id", "coder"),
                 "LLM_MODEL_NAME": settings.get("llm_model_name", ""),
@@ -122,6 +122,14 @@ class DockerManager:
                 "LLM_REASONING": settings.get("llm_reasoning", "false"),
                 "LLM_VISION": settings.get("llm_vision", "false"),
                 "LLM_LOCAL_ONLY": settings.get("llm_local_only", "true"),
+            }
+        )
+        # Project env (spec 06): one container per user, so every project's
+        # vars land in the same environment; naming conventions keep them apart.
+        env.update(db.project_env_map(int(ws["user_id"])))
+        env.update(
+            {
+                "OPENCODE_PASSWORD": ws["opencode_password"],
                 # What the workspace tells its own agent about how it is reached.
                 # Display-only: kept out of the config fingerprint so reaching the
                 # portal through another host does not recreate a running stack.
@@ -131,7 +139,7 @@ class DockerManager:
                 "DEVHUB_BASE_PORT": str(ws["base_port"]),
                 "DEVHUB_PUBLIC_HOST": host,
                 "DEVHUB_PORTS": "|".join(
-                    f"{port['name']}:{port['container']}:{ws['base_port'] + port['offset']}"
+                    f"{port['name']}:{ws['base_port'] + port['offset'] if port['offset'] else port['container']}:{ws['base_port'] + port['offset']}"
                     for port in template["ports"]
                 ),
             }
@@ -162,28 +170,41 @@ class DockerManager:
         merged.update({k: v for k, v in env.items() if k.startswith("LLM_")})
         return merged
 
-    def _published_ports(self, ws, template: dict) -> dict[str, int]:
+    def _published_ports(self, ws) -> dict[str, int]:
         """Container port -> host port for this workspace.
 
-        Template ports keep their offset layout; the rest of the user's preview
-        block is published with the same number on both sides, so a new project
-        can listen on its own port without recreating the container (spec 13.3).
+        Spec 13.3: every preview port is published with the same number on
+        both sides. Starters listen via `devhub-port <name>`, which returns
+        the host number from `.devhub.json`, so the agent's `curl
+        127.0.0.1:<port>` and the user's URL are the same port. Only offset 0
+        (OpenCode) keeps its fixed container port.
         """
-        ports = {
-            f"{port['container']}/tcp": ws["base_port"] + port["offset"]
-            for port in template["ports"]
-        }
-        used_offsets = {port["offset"] for port in template["ports"]}
+        ports: dict[str, int] = {f"{OPENCODE_PORT}/tcp": ws["base_port"]}
         for offset in range(1, self.cfg.WORKSPACE_SLOT_STRIDE):
-            if offset in used_offsets:
-                continue
             host_port = ws["base_port"] + offset
             ports[f"{host_port}/tcp"] = host_port
         return ports
 
-    def _config_fingerprint(self, ws, template: dict, env: dict) -> str:
+    def _resolve_limits(self, ws, settings: dict) -> dict[str, object]:
+        """Per-user overrides (spec 07) win over the global settings, which
+        fall back to the Config defaults."""
+        mem, cpus, pids = db.user_limits(int(ws["user_id"]))
+        memory = mem or settings.get("workspace_memory") or self.cfg.WORKSPACE_MEMORY
+        try:
+            cpu_value = float(cpus if cpus is not None else settings.get("workspace_cpus", self.cfg.WORKSPACE_CPUS))
+        except (TypeError, ValueError):
+            cpu_value = float(self.cfg.WORKSPACE_CPUS)
+        try:
+            pids_value = int(pids if pids is not None else settings.get("workspace_pids", self.cfg.WORKSPACE_PIDS))
+        except (TypeError, ValueError):
+            pids_value = int(self.cfg.WORKSPACE_PIDS)
+        return {"memory": str(memory), "cpus": cpu_value, "pids": pids_value}
+
+    def _config_fingerprint(self, ws, template: dict, env: dict, limits: dict | None = None) -> str:
         """Hash everything that decides the container spec, image IDs included."""
-        ports = self._published_ports(ws, template)
+        if limits is None:
+            limits = self._resolve_limits(ws, db.get_settings())
+        ports = self._published_ports(ws)
         sidecars = [
             {
                 "name": spec.get("name"),
@@ -205,9 +226,9 @@ class DockerManager:
             "image": self._image_id(self._selected_image(template)),
             "ports": ports,
             "env": {k: v for k, v in env.items() if not k.startswith("DEVHUB_")},
-            "memory": self.cfg.WORKSPACE_MEMORY,
-            "cpus": self.cfg.WORKSPACE_CPUS,
-            "pids": self.cfg.WORKSPACE_PIDS,
+            "memory": limits["memory"],
+            "cpus": limits["cpus"],
+            "pids": limits["pids"],
             "sidecars": sidecars,
         }
         blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
@@ -223,7 +244,8 @@ class DockerManager:
         self._ensure_volume(ws["volume"], ws)
 
         env = self._workspace_env(ws, template, settings, public_host)
-        fingerprint = self._config_fingerprint(ws, template, env)
+        limits = self._resolve_limits(ws, settings)
+        fingerprint = self._config_fingerprint(ws, template, env, limits)
 
         container = None
         try:
@@ -245,21 +267,48 @@ class DockerManager:
                 container.start()
             return
 
-        ports = self._published_ports(ws, template)
-        self.client.containers.run(
-            image,
-            name=ws["container_name"],
-            detach=True,
-            environment=env,
-            volumes={ws["volume"]: {"bind": "/home/dev", "mode": "rw"}},
-            ports=ports,
-            network=network.name,
-            mem_limit=self.cfg.WORKSPACE_MEMORY,
-            nano_cpus=int(self.cfg.WORKSPACE_CPUS * 1_000_000_000),
-            pids_limit=self.cfg.WORKSPACE_PIDS,
-            restart_policy={"Name": "unless-stopped"},
-            labels={**self._labels(ws), CONFIG_LABEL: fingerprint},
-        )
+        ports = self._published_ports(ws)
+        self._run_main(image, ws, env, limits, network, ports, fingerprint)
+
+    def _run_main(self, image, ws, env, limits, network, ports, fingerprint) -> None:
+        """Create+start the main container, retrying a dockerd race.
+
+        A just-removed container can hold its host port bindings for a moment
+        after removal, so a restart that immediately starts the replacement
+        can fail with "port is already allocated". Retrying with the leftover
+        container removed each round keeps the operation atomic enough and
+        never leaves a half-created container behind.
+        """
+        last: APIError | None = None
+        for attempt in range(15):
+            self.remove_main(ws)
+            container = self.client.containers.create(
+                image,
+                name=ws["container_name"],
+                detach=True,
+                environment=env,
+                volumes={ws["volume"]: {"bind": "/home/dev", "mode": "rw"}},
+                ports=ports,
+                network=network.name,
+                mem_limit=limits["memory"],
+                nano_cpus=int(limits["cpus"] * 1_000_000_000),
+                pids_limit=limits["pids"],
+                restart_policy={"Name": "unless-stopped"},
+                labels={**self._labels(ws), CONFIG_LABEL: fingerprint},
+            )
+            try:
+                container.start()
+                return
+            except APIError as exc:
+                last = exc
+                if "port is already allocated" not in str(exc):
+                    self.remove_main(ws)
+                    raise
+                log.info("host ports not released yet; retry %d for %s", attempt + 1, ws["container_name"])
+                time.sleep(1.0)
+        self.remove_main(ws)
+        assert last is not None
+        raise last
 
     def _start_sidecars(self, ws, template: dict, network, env: dict, fingerprint: str) -> None:
         for spec in template.get("sidecars", []):
@@ -474,6 +523,9 @@ class DockerManager:
             "template": project["template_id"],
             "opencode": {"container": OPENCODE_PORT, "host": int(ws["base_port"])},
             "ports": {p["name"]: p["port"] for p in self.preview_ports(project)},
+            # Names only (spec 06): the values stay out of the container's
+            # world-readable metadata; AGENTS.md points at them.
+            "env_keys": [row["key"] for row in db.list_project_env(int(project["id"]))],
         }
         blob = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
         result = container.exec_run(
@@ -916,13 +968,54 @@ class DockerManager:
             net_bytes += int(iface.get("rx_bytes", 0)) + int(iface.get("tx_bytes", 0))
         return cpu_percent, net_bytes
 
+    def container_stats(self) -> list[dict]:
+        """One usage sample per managed container (main + sidecars, spec 07)."""
+        sampled_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        samples: list[dict] = []
+        for container in self.client.containers.list(filters={"label": f"{MANAGED_LABEL}=true"}):
+            try:
+                stats = container.stats(stream=False, decode=True)
+            except (DockerException, APIError):
+                continue
+            cpu_percent = 0.0
+            try:
+                cpu = stats["cpu_stats"]
+                pre = stats["precpu_stats"]
+                cpu_delta = cpu["cpu_usage"]["total_usage"] - pre["cpu_usage"]["total_usage"]
+                system_delta = cpu.get("system_cpu_usage", 0) - pre.get("system_cpu_usage", 0)
+                online = cpu.get("online_cpus") or len(cpu["cpu_usage"].get("percpu_usage") or [1])
+                if cpu_delta > 0 and system_delta > 0:
+                    cpu_percent = (cpu_delta / system_delta) * online * 100.0
+            except (KeyError, TypeError, ZeroDivisionError):
+                cpu_percent = 0.0
+            mem = stats.get("memory_stats") or {}
+            pids = (stats.get("pids_stats") or {}).get("current")
+            samples.append(
+                {
+                    "container": container.name,
+                    "sampled_at": sampled_at,
+                    "cpu_percent": round(cpu_percent, 2),
+                    "mem_used": int(mem.get("usage") or 0),
+                    "mem_limit": int(mem.get("limit") or 0),
+                    "pids": int(pids or 0),
+                    "started_at": (container.attrs.get("State") or {}).get("StartedAt") or "",
+                }
+            )
+        return samples
+
     def track_idle(self, ws, cpu_percent: float, net_bytes: int) -> int:
-        """Update and return the number of consecutive idle observations."""
+        """Update and return the number of consecutive idle observations.
+
+        The portal's own per-cycle polling (OpenCode session list + preview
+        probes) moves ~10-40 KB through the container, so the traffic guard
+        sits above that baseline: real browsing or LLM traffic is far larger,
+        and a live preview already touches last_active via the probe itself.
+        """
         state = self._idle.setdefault(ws["container_name"], {"count": 0, "net": None})
         previous = state["net"]
         state["net"] = net_bytes
         net_delta = 0 if previous is None else max(0, net_bytes - previous)
-        if cpu_percent < 2.0 and net_delta < 4096:
+        if cpu_percent < 2.0 and net_delta < 65536:
             state["count"] += 1
         else:
             state["count"] = 0

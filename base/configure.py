@@ -86,6 +86,16 @@ def current_branch(workspace: Path) -> str:
     return head.removeprefix("ref: refs/heads/") if head.startswith("ref: refs/heads/") else ""
 
 
+def project_env_keys(project_dir: Path) -> list[str]:
+    """Env var names the portal injects for this project (values are not here)."""
+    try:
+        data = json.loads((project_dir / ".devhub.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    keys = data.get("env_keys") or []
+    return [k for k in keys if isinstance(k, str)]
+
+
 def devhub_block(workspace: Path) -> str:
     container = env("DEVHUB_CONTAINER", "devhub-workspace")
     host = env("DEVHUB_PUBLIC_HOST", "localhost")
@@ -94,6 +104,14 @@ def devhub_block(workspace: Path) -> str:
         f"| {name} | `{container_port}` | <http://{host}:{host_port}> |"
         for name, container_port, host_port in ports
     )
+    env_keys = project_env_keys(workspace)
+    env_line = ""
+    if env_keys:
+        names = "・".join(f"`{k}`" for k in env_keys)
+        env_line = (
+            f"\n- DevHub が環境変数 {names} をこのコンテナに注入している。値はどこにも表示されない;"
+            " 外部 API キーなどはこれらの環境変数として読み、ファイルやコミットに書かない。\n"
+        )
     branch = current_branch(workspace)
     if branch:
         git_start = f"`{workspace}` は git リポジトリ(現在のブランチ `{branch}`)。"
@@ -114,7 +132,7 @@ def devhub_block(workspace: Path) -> str:
 あなたは DevHub の Docker コンテナ `{container}` の中(Linux、ユーザー `dev`)で作業している。
 プロジェクトディレクトリは `{workspace}`。あなたが実行するコマンドはすべてこのコンテナの中で動く。
 `/home/dev` は永続 volume なので、ファイルはここに置けば再起動後も残る。
-{siblings}
+{siblings}{env_line}
 ## 画面の見せ方(重要)
 
 ユーザーのブラウザはあなたの `localhost` / `127.0.0.1` に到達できない。コンテナのポートは DevHub が下の URL に公開している。

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
 import shutil
@@ -17,9 +18,16 @@ from .config import settings as cfg
 # v3: shared-container model — only the default project row carries the
 #     container/network/volume names; extra projects ride on it (NULL columns).
 #     Also the git status cache and bundle_path columns (spec 03).
-SCHEMA_VERSION = 3
+# v4: templates table (DB specs override same-id files on disk, spec 08),
+#     per-project schedule columns (spec 05) and per-user limit columns (spec 07).
+SCHEMA_VERSION = 4
 
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+
+# Project env (spec 06): shell-safe uppercase identifiers only. LLM_*,
+# DEVHUB_* and a few core names are portal-owned and rejected.
+ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+ENV_RESERVED = {"PATH", "HOME", "USER", "SHELL", "PWD", "TMPDIR", "LANG"}
 
 
 class PortRangeError(RuntimeError):
@@ -32,10 +40,13 @@ CREATE TABLE IF NOT EXISTS users (
     username      TEXT NOT NULL UNIQUE,
     display_name  TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL,
-    is_admin      INTEGER NOT NULL DEFAULT 0,
-    slot          INTEGER NOT NULL UNIQUE,
-    template_id   TEXT NOT NULL,
-    created_at    TEXT NOT NULL
+    is_admin INTEGER NOT NULL DEFAULT 0,
+    slot INTEGER NOT NULL UNIQUE,
+    template_id TEXT NOT NULL,
+    mem_limit TEXT,                    -- spec 07: NULL = global default
+    cpus REAL,
+    pids INTEGER,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS projects (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,6 +70,8 @@ CREATE TABLE IF NOT EXISTS projects (
     git_committed_at  TEXT,
     git_dirty         INTEGER,
     bundle_path       TEXT,
+    idle_minutes      INTEGER,               -- NULL: global setting; 0: never auto-stop (spec 05)
+    auto_start        TEXT,                  -- "HH:MM" JST daily, NULL: off (spec 05)
     UNIQUE(user_id, slug)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS projects_active_port
@@ -89,6 +102,34 @@ CREATE TABLE IF NOT EXISTS notify_sent (
     key      TEXT PRIMARY KEY,          -- audit:<id> or probe:<project>:<port>:<stamp>
     sent_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_start_fired (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    stamp      TEXT NOT NULL,           -- YYYY-MM-DDTHH:MM (JST minute)
+    fired_at   TEXT NOT NULL,
+    UNIQUE(project_id, stamp)
+);
+CREATE TABLE IF NOT EXISTS project_env (
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, key)
+);
+CREATE TABLE IF NOT EXISTS container_stats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    container TEXT NOT NULL,
+    sampled_at TEXT NOT NULL,
+    cpu_percent REAL,
+    mem_used INTEGER,
+    mem_limit INTEGER,
+    pids INTEGER
+);
+CREATE INDEX IF NOT EXISTS container_stats_lookup ON container_stats(container, sampled_at);
+CREATE TABLE IF NOT EXISTS templates (
+    id         TEXT PRIMARY KEY,
+    spec       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -108,6 +149,9 @@ DEFAULT_SETTINGS = {
     "llm_local_only": cfg.LLM_LOCAL_ONLY,
     "notify_webhook_url": "",
     "notify_events": "idle_stop,start_blocked,probe_down",
+    "workspace_memory": cfg.WORKSPACE_MEMORY,
+    "workspace_cpus": str(cfg.WORKSPACE_CPUS),
+    "workspace_pids": str(cfg.WORKSPACE_PIDS),
 }
 
 
@@ -129,6 +173,8 @@ def init() -> None:
         _migrate(conn)
         _migrate_shared_container(conn)
         _migrate_git_columns(conn)
+        _migrate_schedule_columns(conn)
+        _migrate_user_limit_columns(conn)
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -249,6 +295,32 @@ def _migrate_git_columns(conn: sqlite3.Connection) -> None:
     ):
         if column not in existing:
             conn.execute(f"ALTER TABLE projects ADD COLUMN {column} {kind}")
+
+
+def _migrate_schedule_columns(conn: sqlite3.Connection) -> None:
+    """v4 (spec 05): per-project idle grace and daily auto-start.
+
+    Idempotent: adds only the columns that are still missing.
+    """
+    existing = {c[1] for c in conn.execute("PRAGMA table_info(projects)").fetchall()}
+    for column, kind in (
+        ("idle_minutes", "INTEGER"),
+        ("auto_start", "TEXT"),
+    ):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE projects ADD COLUMN {column} {kind}")
+
+
+def _migrate_user_limit_columns(conn: sqlite3.Connection) -> None:
+    """v4 (spec 07): per-user resource limits on the users row."""
+    existing = {c[1] for c in conn.execute("PRAGMA table_info(users)").fetchall()}
+    for column, kind in (
+        ("mem_limit", "TEXT"),
+        ("cpus", "REAL"),
+        ("pids", "INTEGER"),
+    ):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
 
 
 def bootstrap() -> str | None:
@@ -554,6 +626,165 @@ def touch_project(project_id: int) -> None:
         )
 
 
+def set_project_idle(project_id: int, minutes: int | None) -> None:
+    """NULL = follow the global setting; 0 = never auto-stop (spec 05)."""
+    with connect() as conn:
+        conn.execute("UPDATE projects SET idle_minutes = ? WHERE id = ?", (minutes, project_id))
+
+
+def set_project_auto_start(project_id: int, hhmm: str | None) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE projects SET auto_start = ? WHERE id = ?", (hhmm, project_id))
+
+
+def auto_start_fired(project_id: int, stamp: str) -> bool:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM auto_start_fired WHERE project_id = ? AND stamp = ?",
+            (project_id, stamp),
+        ).fetchone() is not None
+
+
+def mark_auto_start_fired(project_id: int, stamp: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO auto_start_fired(project_id, stamp, fired_at) VALUES(?, ?, ?) "
+            "ON CONFLICT(project_id, stamp) DO NOTHING",
+            (project_id, stamp, now_iso()),
+        )
+        conn.execute(
+            "DELETE FROM auto_start_fired WHERE fired_at < ?",
+            ((datetime.now(timezone.utc) - timedelta(days=7)).isoformat(),),
+        )
+
+
+# --------------------------------------------------------------------- project env
+def valid_env_key(key: str) -> bool:
+    return bool(
+        ENV_KEY_RE.fullmatch(key)
+        and not key.startswith(("DEVHUB_", "LLM_"))
+        and key not in ENV_RESERVED
+    )
+
+
+def set_project_env(project_id: int, key: str, value: str) -> None:
+    """Store one project env var. Raises ValueError on invalid key/value."""
+    if not valid_env_key(key):
+        raise ValueError(f"環境変数名 {key} は使えません(大文字英数字と_、LLM_*/DEVHUB_* と PATH 等は予約)")
+    if len(value) > 4096 or any(ch in value for ch in "\n\r\0"):
+        raise ValueError("値は4096字まで、改行は使えません")
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO project_env(project_id, key, value, updated_at) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (project_id, key, value, now_iso()),
+        )
+
+
+def delete_project_env(project_id: int, key: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM project_env WHERE project_id = ? AND key = ?", (project_id, key))
+
+
+def list_project_env(project_id: int) -> list[sqlite3.Row]:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT key, value, updated_at FROM project_env WHERE project_id = ? ORDER BY key",
+            (project_id,),
+        ).fetchall()
+
+
+def project_env_map(user_id: int) -> dict[str, str]:
+    """Every env var of every project of this user (one container, one env)."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT e.key, e.value FROM project_env e
+               JOIN projects p ON p.id = e.project_id
+               WHERE p.user_id = ? ORDER BY p.id, e.key""",
+            (user_id,),
+        ).fetchall()
+    return {row["key"]: row["value"] for row in rows}
+
+
+# ------------------------------------------------------------------ resource stats
+def record_container_stats(rows: list[dict]) -> None:
+    if not rows:
+        return
+    with connect() as conn:
+        conn.executemany(
+            "INSERT INTO container_stats(container, sampled_at, cpu_percent, mem_used, mem_limit, pids)"
+            " VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    r["container"], r["sampled_at"], r["cpu_percent"],
+                    r["mem_used"], r["mem_limit"], r["pids"],
+                )
+                for r in rows
+            ],
+        )
+
+
+def prune_container_stats(hours: int = 48) -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with connect() as conn:
+        conn.execute("DELETE FROM container_stats WHERE sampled_at < ?", (cutoff,))
+
+
+def latest_container_stats() -> dict[str, sqlite3.Row]:
+    """Newest sample per managed container."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT s.* FROM container_stats s
+               JOIN (SELECT container, MAX(sampled_at) AS m FROM container_stats GROUP BY container) t
+                 ON t.container = s.container AND t.m = s.sampled_at"""
+        ).fetchall()
+    return {row["container"]: row for row in rows}
+
+
+def container_peaks(hours: int = 24) -> dict[str, tuple[float, int]]:
+    """24h peak (cpu_percent, mem_used) per container."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT container, MAX(cpu_percent) AS cpu, MAX(mem_used) AS mem
+               FROM container_stats WHERE sampled_at >= ? GROUP BY container""",
+            (cutoff,),
+        ).fetchall()
+    return {row["container"]: (row["cpu"] or 0.0, row["mem"] or 0) for row in rows}
+
+
+def container_cpu_spark(container: str, hours: int = 24) -> list[float]:
+    """Hourly max CPU% for one container, oldest first (spec 02 sparkline)."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT strftime('%Y-%m-%dT%H', sampled_at) AS hour, MAX(cpu_percent) AS cpu
+               FROM container_stats WHERE container = ? AND sampled_at >= ?
+               GROUP BY hour ORDER BY hour""",
+            (container, cutoff),
+        ).fetchall()
+    return [row["cpu"] or 0.0 for row in rows]
+
+
+# ------------------------------------------------------------------- user limits
+def set_user_limits(user_id: int, mem_limit: str | None, cpus: float | None, pids: int | None) -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE users SET mem_limit = ?, cpus = ?, pids = ? WHERE id = ?",
+            (mem_limit, cpus, pids, user_id),
+        )
+
+
+def user_limits(user_id: int) -> tuple[str | None, float | None, int | None]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT mem_limit, cpus, pids FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+    if row is None:
+        return (None, None, None)
+    return (row["mem_limit"], row["cpus"], row["pids"])
+
+
 def record_git_status(
     project_id: int, branch: str | None, commit_hash: str | None,
     committed_at: str | None, dirty: bool | None,
@@ -741,6 +972,53 @@ def save_settings(values: dict[str, str]) -> None:
                 (key, str(value)),
             )
         _audit(conn, "admin", "save_settings", ",".join(sorted(values)))
+
+
+# ------------------------------------------------------------------- templates
+# DB rows override same-id template.json files (spec 08). The files stay on
+# disk as the seed; deleting a row restores the file version.
+
+TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}$")
+
+
+def list_template_specs() -> dict[str, dict]:
+    """template_id -> parsed spec. A corrupt row is skipped, like a bad file."""
+    with connect() as conn:
+        rows = conn.execute("SELECT id, spec, updated_at FROM templates ORDER BY id").fetchall()
+    out: dict[str, dict] = {}
+    for row in rows:
+        try:
+            spec = json.loads(row["spec"])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(spec, dict):
+            spec["_updated_at"] = row["updated_at"]
+            out[row["id"]] = spec
+    return out
+
+
+def upsert_template_spec(template_id: str, spec: dict) -> None:
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO templates(id, spec, updated_at) VALUES(?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, updated_at = excluded.updated_at""",
+            (template_id, json.dumps(spec, ensure_ascii=False), now_iso()),
+        )
+        _audit(conn, "admin", "save_template", template_id)
+
+
+def delete_template_spec(template_id: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM templates WHERE id = ?", (template_id,))
+        _audit(conn, "admin", "delete_template", template_id)
+
+
+def template_usage(template_id: str) -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM projects WHERE template_id = ?", (template_id,)
+        ).fetchone()
+    return int(row["n"])
 
 
 def _audit(conn: sqlite3.Connection, actor: str, action: str, detail: str) -> None:

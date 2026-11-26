@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block title %}テンプレート{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>テンプレート管理</h1>
+    <p class="muted">DB の定義が同名の <code>template.json</code> を上書きします。変更は<strong>次回起動時の再作成</strong>で反映されます(起動中は変わりません)。</p>
+  </div>
+</div>
+
+<section class="card">
+  <h2>一覧</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>id</th><th>名前</th><th>ports</th><th>必要ポート数</th><th>使用プロジェクト</th><th>出所</th><th>更新</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for t in template_rows %}
+        <tr>
+          <td><code>{{ t.id }}</code></td>
+          <td>{{ t.name }}<div class="muted small">{{ t.description }}</div></td>
+          <td class="small mono">
+            {%- for p in t.ports -%}
+            {{ p.name }}:{{ p.offset }}{% if not loop.last %} ・ {% endif %}
+            {%- endfor -%}
+          </td>
+          <td>{{ t.span }}</td>
+          <td>{{ t.usage }}</td>
+          <td class="small">
+            {% if t.in_db %}<span class="tag">DB</span>{% endif %}
+            {% if t.on_disk %}<span class="tag">file</span>{% endif %}
+          </td>
+          <td class="small muted">{{ t.updated_at }}</td>
+          <td class="actions-cell">
+            <a class="ghost small-btn" href="/admin/templates?editing={{ t.id }}">編集</a>
+            {% if t.in_db %}
+            <form method="post" action="/admin/templates/{{ t.id }}/delete" class="inline"
+                  onsubmit="return confirm('{{ t.id }} の DB 定義を削除しますか?');">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="ghost small-btn danger">削除</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">ポート帯は 1 ユーザー {{ stride - 1 }} 個 (offset 1〜{{ stride - 1 }})。offset 0 は OpenCode 専用でちょうど 1 個必要です。</p>
+</section>
+
+{% if editing or back %}
+<section class="card">
+  <h2>{{ 'テンプレートを追加' if creating else 'テンプレートを編集' }}</h2>
+  {% if form_errors %}
+  <div class="flash err">
+    <ul>{% for e in form_errors %}<li>{{ e }}</li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  <form method="post" action="/admin/templates" id="tpl-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="form-grid">
+      <label>id (英小文字・数字・ハイフン 2〜31)
+        <input type="text" name="template_id" value="{{ editing.id if editing else '' }}"
+               pattern="[a-z0-9][a-z0-9-]{1,30}" required {{ 'readonly' if editing and not creating and not back else '' }}>
+      </label>
+      <label>名前
+        <input type="text" name="name" value="{{ editing.name if editing else '' }}" maxlength="60">
+      </label>
+      <label>image (任意・存在しない場合は起動時にエラー)
+        <input type="text" name="image" value="{{ editing.image if editing else '' }}" placeholder="devhub/&lt;id&gt;:latest">
+      </label>
+      <label>説明
+        <input type="text" name="description" value="{{ editing.description if editing else '' }}" maxlength="200">
+      </label>
+    </div>
+    <div class="mini-label"><span class="muted">ports (offset 0 = OpenCode)</span>
+      <button type="button" class="ghost small-btn" onclick="addPortRow()">行を追加</button>
+    </div>
+    <table class="table" id="port-rows">
+      <thead><tr><th>名前</th><th>container</th><th>offset</th><th></th></tr></thead>
+      <tbody>
+        {% for p in (editing.ports if editing else [{'name': 'OpenCode', 'container': 4096, 'offset': 0}, {'name': 'Web', 'container': 5173, 'offset': 1}]) %}
+        <tr>
+          <td><input type="text" name="ports_name" value="{{ p.name }}" class="small-input"></td>
+          <td><input type="number" name="ports_container" value="{{ p.container }}" min="1" max="65535" class="small-input"></td>
+          <td><input type="number" name="ports_offset" value="{{ p.offset }}" min="0" max="{{ stride - 1 }}" class="small-input"></td>
+          <td><button type="button" class="ghost small-btn danger" onclick="this.closest('tr').remove()">×</button></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <label>sidecars (JSON 配列・任意)
+      <textarea name="sidecars_json" rows="4" placeholder='[{"name":"db","image":"postgres:16","env":{"POSTGRES_PASSWORD":"..."}}]'>{{ sidecars_raw if sidecars_raw else (editing.sidecars | tojson if editing and editing.sidecars else '') }}</textarea>
+    </label>
+    <p class="hint">新しいイメージを使う場合は host 側でビルドが必要です:
+      <code>docker build -t &lt;image&gt; templates/&lt;id&gt;</code> → <code>scripts/build-images.sh</code> に追記。</p>
+    <div><button type="submit" class="primary">保存</button>
+      <a class="ghost small-btn" href="/admin/templates">キャンセル</a></div>
+  </form>
+</section>
+<script>
+function addPortRow() {
+  const tbody = document.querySelector('#port-rows tbody');
+  const tr = document.createElement('tr');
+  tr.innerHTML = '<td><input type="text" name="ports_name" class="small-input"></td>' +
+    '<td><input type="number" name="ports_container" value="8080" min="1" max="65535" class="small-input"></td>' +
+    '<td><input type="number" name="ports_offset" min="0" max="{{ stride - 1 }}" class="small-input"></td>' +
+    '<td><button type="button" class="ghost small-btn danger" onclick="this.closest(\'tr\').remove()">×</button></td>';
+  tbody.appendChild(tr);
+}
+</script>
+{% else %}
+<section class="card">
+  <h2>追加</h2>
+  <p class="muted">既存テンプレートを複製して名前・ports・sidecars を変えられます。スターターは base に選んだテンプレートのものが使われます。</p>
+  <a class="primary" href="/admin/templates?editing=new">新しいテンプレート</a>
+</section>
+{% endif %}
+{% endblock %}

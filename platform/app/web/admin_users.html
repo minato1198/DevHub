@@ -48,7 +48,7 @@
     <table>
       <thead>
         <tr>
-          <th>#</th><th>ユーザー</th><th>テンプレート</th><th>ポート</th><th>状態</th><th>操作</th>
+          <th>#</th><th>ユーザー</th><th>テンプレート</th><th>ポート</th><th>状態</th><th>使用量</th><th>上限</th><th>操作</th>
         </tr>
       </thead>
       <tbody>
@@ -73,6 +73,25 @@
           </td>
           <td><code>{{ u.base_port }}</code></td>
           <td><span class="badge {{ 'ok' if u.workspace_status == 'running' else 'off' }}">{{ labels.get(u.workspace_status, u.workspace_status) }}</span></td>
+          {% set s = usage.get(u.id) %}
+          <td class="small">
+            {% if s %}
+              CPU {{ '%.1f'|format(s.cpu_percent or 0) }}%<br>
+              {{ ((s.mem_used or 0) / 1048576)|round(1) }} MiB
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td>
+            <form method="post" action="/admin/users/{{ u.id }}/limits" class="inline limits-form">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="text" name="mem_limit" class="small-input" placeholder="mem (2560m)" value="{{ u.mem_limit or '' }}">
+              <input type="text" name="cpus" class="small-input" placeholder="cpus" value="{{ u.cpus if u.cpus is not none else '' }}">
+              <input type="text" name="pids" class="small-input" placeholder="pids" value="{{ u.pids if u.pids is not none else '' }}">
+              <button type="submit" class="ghost small-btn">適用</button>
+            </form>
+            <div class="muted small">空 = グローバル ({{ settings.workspace_memory }} / {{ settings.workspace_cpus }} / {{ settings.workspace_pids }})</div>
+          </td>
           <td class="actions-cell">
             <form method="post" action="/admin/users/{{ u.id }}/start" class="inline">
               <input type="hidden" name="csrf" value="{{ csrf }}">

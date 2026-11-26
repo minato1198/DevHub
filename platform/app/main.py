@@ -16,7 +16,7 @@ import tempfile
 import time
 import urllib.request
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -36,7 +36,7 @@ from .docker_manager import (
     DockerManager,
     WorkspaceError,
 )
-from .templates_repo import host_ports, load_templates, preview_span
+from .templates_repo import host_ports, load_templates, preview_span, validate_spec
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("devhub.portal")
@@ -664,6 +664,139 @@ def project_create(
     return RedirectResponse(f"/?msg=プロジェクト {slug} を作成しました", status_code=303)
 
 
+@app.post("/projects/{project_id}/idle")
+def project_idle(
+    request: Request,
+    project_id: int,
+    idle_minutes: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Per-project idle grace: '' = global, 0 = never auto-stop (spec 05)."""
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    value: int | None
+    if idle_minutes == "":
+        value = None
+    elif idle_minutes in {"30", "60", "120", "0"}:
+        value = int(idle_minutes)
+    else:
+        raise HTTPException(status_code=400, detail="invalid idle_minutes")
+    db.set_project_idle(int(project["id"]), value)
+    label = {None: "既定", 0: "停止しない"}.get(value, f"{value}分")
+    db.audit(user["username"], "set_project_idle", f"{project['slug']} -> {label}")
+    return RedirectResponse("/", status_code=303)
+
+
+@app.post("/projects/{project_id}/auto-start")
+def project_auto_start(
+    request: Request,
+    project_id: int,
+    auto_start: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Daily JST auto-start for the container-owning project (spec 05)."""
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    auto_start = auto_start.strip()
+    if auto_start and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", auto_start):
+        # time inputs submit "HH:MM"; reject anything else
+        return render(request, "error.html", title="時刻が不正です", detail="HH:MM の形で指定してください。", back="/")
+    if auto_start and project["slug"] != "default":
+        return render(
+            request,
+            "error.html",
+            title="定時起動はコンテナ単位です",
+            detail="定時起動は default プロジェクトに設定してください(default の起動で全プロジェクトが起動します)。",
+            back="/",
+        )
+    db.set_project_auto_start(int(project["id"]), auto_start or None)
+    db.audit(user["username"], "set_auto_start", f"{project['slug']} -> {auto_start or 'off'}")
+    return RedirectResponse("/", status_code=303)
+
+
+def env_mask(value: str) -> str:
+    """Values never appear in plain text in the portal UI (spec 06)."""
+    return "•" * 4 + value[-4:] if len(value) > 4 else "•" * max(len(value), 1)
+
+
+@app.get("/projects/{project_id}/env", response_class=HTMLResponse)
+def project_env_page(request: Request, project_id: int):
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    rows = db.list_project_env(int(project["id"]))
+    return render(
+        request,
+        "project_env.html",
+        card_project=project,
+        env_rows=[{"key": r["key"], "mask": env_mask(r["value"]), "updated_at": r["updated_at"]} for r in rows],
+    )
+
+
+@app.post("/projects/{project_id}/env")
+def project_env_save(
+    request: Request,
+    project_id: int,
+    key: str = Form(""),
+    value: str = Form(""),
+    apply_now: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    key = key.strip().upper()
+    try:
+        db.set_project_env(int(project["id"]), key, value)
+    except ValueError as exc:
+        return render(request, "error.html", title="環境変数を保存できません", detail=str(exc),
+                      back=f"/projects/{project_id}/env")
+    db.audit(user["username"], "set_project_env", f"{project['slug']}.{key}")
+    # Fingerprint changes either way; recreating now is an explicit choice so a
+    # running dev server is never dropped by a save alone (spec 06).
+    if apply_now:
+        workspace = db.get_default_project(int(project["user_id"]))
+        if workspace and manager(request).status(workspace) == "running":
+            settings = db.get_settings()
+            try:
+                manager(request).restart(workspace, settings, public_host(request, settings))
+                provision_projects(request, workspace)
+                db.audit(user["username"], "restart_for_env", workspace["container_name"])
+            except Exception as exc:
+                log.exception("env apply-now restart failed")
+                return render(request, "error.html", title="再起動に失敗しました", detail=str(exc)[:800], back="/")
+    return RedirectResponse(f"/projects/{project_id}/env", status_code=303)
+
+
+@app.post("/projects/{project_id}/env/delete")
+def project_env_delete(
+    request: Request,
+    project_id: int,
+    key: str = Form(""),
+    apply_now: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    key = key.strip().upper()
+    db.delete_project_env(int(project["id"]), key)
+    db.audit(user["username"], "delete_project_env", f"{project['slug']}.{key}")
+    if apply_now:
+        workspace = db.get_default_project(int(project["user_id"]))
+        if workspace and manager(request).status(workspace) == "running":
+            settings = db.get_settings()
+            try:
+                manager(request).restart(workspace, settings, public_host(request, settings))
+                provision_projects(request, workspace)
+                db.audit(user["username"], "restart_for_env", workspace["container_name"])
+            except Exception as exc:
+                log.exception("env apply-now restart failed")
+                return render(request, "error.html", title="再起動に失敗しました", detail=str(exc)[:800], back="/")
+    return RedirectResponse(f"/projects/{project_id}/env", status_code=303)
+
+
 @app.get("/projects/{project_id}/open")
 def project_open(request: Request, project_id: int):
     user = require_user(request)
@@ -907,10 +1040,16 @@ def admin_root(request: Request):
 @app.get("/admin/users", response_class=HTMLResponse)
 def admin_users(request: Request):
     require_admin(request)
+    stats = db.latest_container_stats()
+    usage = {}
+    for user in db.list_users():
+        row = stats.get(f"devhub-ws-{user['username']}")
+        usage[user["id"]] = row
     return render(
         request,
         "admin_users.html",
         users=db.list_users(),
+        usage=usage,
         running_count=len(manager(request).running_workspaces()),
         running_limit=running_limit(db.get_settings()),
     )
@@ -997,6 +1136,49 @@ def admin_set_template(
         db.set_project_status(workspace["id"], "stopped")
     return RedirectResponse(
         "/admin/users?msg=テンプレートを変更しました。次回起動時に再作成されます",
+        status_code=303,
+    )
+
+
+@app.post("/admin/users/{user_id}/limits")
+def admin_set_limits(
+    request: Request,
+    user_id: int,
+    mem_limit: str = Form(""),
+    cpus: str = Form(""),
+    pids: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Per-user resource caps (spec 07). Empty = follow the global default."""
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    if db.get_user(user_id) is None:
+        raise HTTPException(status_code=404)
+    mem = mem_limit.strip().lower() or None
+    if mem and not re.fullmatch(r"\d{1,6}(?:kb|mb|gb|k|m|g)?", mem):
+        return render(request, "error.html", title="メモリ上限が不正です",
+                      detail="例: 2560m / 3g (数字と単位 k,m,g)。", back="/admin/users")
+    cpu_value: float | None = None
+    if cpus.strip():
+        try:
+            cpu_value = float(cpus)
+        except ValueError:
+            return render(request, "error.html", title="CPU 上限が不正です", detail="数値で入力してください。", back="/admin/users")
+        if not 0.1 <= cpu_value <= 64:
+            return render(request, "error.html", title="CPU 上限が不正です", detail="0.1〜64 の範囲で入力してください。", back="/admin/users")
+    pids_value: int | None = None
+    if pids.strip():
+        try:
+            pids_value = int(pids)
+        except ValueError:
+            return render(request, "error.html", title="プロセス上限が不正です", detail="整数で入力してください。", back="/admin/users")
+        if not 32 <= pids_value <= 1_000_000:
+            return render(request, "error.html", title="プロセス上限が不正です", detail="32〜1000000 の範囲で入力してください。", back="/admin/users")
+    db.set_user_limits(user_id, mem, cpu_value, pids_value)
+    db.audit(admin["username"], "set_user_limits",
+             f"user {user_id}: mem={mem or 'global'} cpus={cpu_value if cpu_value is not None else 'global'} pids={pids_value if pids_value is not None else 'global'}")
+    return RedirectResponse(
+        "/admin/users?msg=上限を変更しました。次回起動時に再作成されます",
         status_code=303,
     )
 
@@ -1101,6 +1283,208 @@ def admin_settings(request: Request):
     return render(request, "admin_settings.html")
 
 
+def _template_rows(request: Request) -> list[dict]:
+    """Templates for the admin table: merged map + origin + usage."""
+    db_specs = db.list_template_specs()
+    disk_ids = _disk_template_ids()
+    rows = []
+    for template_id, template in sorted(request.app.state.templates_map.items()):
+        rows.append(
+            {
+                "id": template_id,
+                "name": template.get("name", template_id),
+                "description": template.get("description", ""),
+                "image": template.get("image", ""),
+                "ports": template.get("ports", []),
+                "sidecars": template.get("sidecars", []),
+                "span": preview_span(template),
+                "usage": db.template_usage(template_id),
+                "in_db": template_id in db_specs,
+                "on_disk": template_id in disk_ids,
+                "updated_at": db_specs.get(template_id, {}).get("_updated_at", ""),
+            }
+        )
+    return rows
+
+
+def _disk_template_ids() -> set[str]:
+    if not cfg.TEMPLATES_DIR.exists():
+        return set()
+    return {p.parent.name for p in cfg.TEMPLATES_DIR.glob("*/template.json")}
+
+
+@app.get("/admin/templates", response_class=HTMLResponse)
+def admin_templates(request: Request, editing: str = ""):
+    require_admin(request)
+    creating = editing == "new"
+    template = None
+    if creating:
+        template = {
+            "id": "", "name": "", "description": "", "image": "",
+            "ports": [{"name": "OpenCode", "container": 4096, "offset": 0},
+                      {"name": "Web", "container": 5173, "offset": 1}],
+            "sidecars": [],
+        }
+    elif editing:
+        template = request.app.state.templates_map.get(editing)
+    return render(
+        request,
+        "admin_templates.html",
+        template_rows=_template_rows(request),
+        editing=template,
+        creating=creating,
+        stride=cfg.WORKSPACE_SLOT_STRIDE,
+    )
+
+
+@app.post("/admin/templates")
+def admin_save_template(
+    request: Request,
+    template_id: str = Form(...),
+    name: str = Form(""),
+    description: str = Form(""),
+    image: str = Form(""),
+    ports_name: list[str] = Form(default=[]),
+    ports_container: list[str] = Form(default=[]),
+    ports_offset: list[str] = Form(default=[]),
+    sidecars_json: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    template_id = template_id.strip().lower()
+
+    def fail(errors: list[str]):
+        return render(
+            request,
+            "admin_templates.html",
+            template_rows=_template_rows(request),
+            editing={
+                "id": template_id,
+                "name": name,
+                "description": description,
+                "image": image,
+                "ports": [
+                    {"name": n, "container": c, "offset": o}
+                    for n, c, o in zip(ports_name, ports_container, ports_offset)
+                ],
+                "sidecars": [],
+            },
+            form_errors=errors,
+            sidecars_raw=sidecars_json,
+            stride=cfg.WORKSPACE_SLOT_STRIDE,
+            back=True,
+        )
+
+    sidecars: list = []
+    if sidecars_json.strip():
+        try:
+            sidecars = json.loads(sidecars_json)
+        except json.JSONDecodeError as exc:
+            return fail([f"sidecars JSON が不正です: {exc}"])
+
+    ports = [
+        {"name": n.strip(), "container": c.strip(), "offset": o.strip()}
+        for n, c, o in zip(ports_name, ports_container, ports_offset)
+        if n.strip() or c.strip() or o.strip()
+    ]
+    spec = {
+        "id": template_id,
+        "name": name.strip() or template_id,
+        "description": description.strip(),
+        "image": image.strip(),
+        "ports": ports,
+        "sidecars": sidecars,
+    }
+    errors = validate_spec(spec)
+    if errors:
+        return fail(errors)
+
+    db.upsert_template_spec(template_id, spec)
+    db.audit(admin["username"], "save_template", f"{template_id} (ports={len(ports)})")
+    request.app.state.templates_map = load_templates(cfg.TEMPLATES_DIR)
+    return RedirectResponse(
+        "/admin/templates?msg=テンプレートを保存しました。次回起動時に再作成されます",
+        status_code=303,
+    )
+
+
+@app.post("/admin/templates/{template_id}/delete")
+def admin_delete_template(request: Request, template_id: str, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    usage = db.template_usage(template_id)
+    if usage:
+        return RedirectResponse(
+            f"/admin/templates?msg={template_id} は {usage} プロジェクトで使用中のため削除できません",
+            status_code=303,
+        )
+    if not db.list_template_specs().get(template_id):
+        return RedirectResponse(
+            f"/admin/templates?msg={template_id} はファイル由来です (DB 上書きはありません)",
+            status_code=303,
+        )
+    db.delete_template_spec(template_id)
+    db.audit(admin["username"], "delete_template", template_id)
+    request.app.state.templates_map = load_templates(cfg.TEMPLATES_DIR)
+    return RedirectResponse(
+        "/admin/templates?msg=DB 上の定義を削除しました。ファイル由来の定義に戻る場合はそのまま復活します",
+        status_code=303,
+    )
+
+
+@app.get("/admin/resources", response_class=HTMLResponse)
+def admin_resources(request: Request):
+    """Live usage of every managed container plus 24h peaks (spec 07)."""
+    require_admin(request)
+    latest = db.latest_container_stats()
+    peaks = db.container_peaks()
+    rows = []
+    for name, row in sorted(latest.items()):
+        peak_cpu, peak_mem = peaks.get(name, (0.0, 0))
+        started = ""
+        uptime = ""
+        try:
+            container = manager(request).client.containers.get(name)
+            started = (container.attrs.get("State") or {}).get("StartedAt") or ""
+            if started:
+                started_dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                delta = datetime.now(timezone.utc) - started_dt
+                hours = int(delta.total_seconds() // 3600)
+                uptime = f"{hours}時間" if hours >= 1 else f"{int(delta.total_seconds() // 60)}分"
+        except Exception:
+            pass
+        rows.append(
+            {
+                "container": name,
+                "sampled_at": row["sampled_at"],
+                "cpu": row["cpu_percent"] or 0.0,
+                "mem_used": row["mem_used"] or 0,
+                "mem_limit": row["mem_limit"] or 0,
+                "pids": row["pids"] or 0,
+                "peak_cpu": peak_cpu,
+                "peak_mem": peak_mem,
+                "uptime": uptime,
+                "spark": db.container_cpu_spark(name),
+            }
+        )
+    return render(request, "admin_resources.html", resource_rows=rows)
+
+
+def _is_float_in(raw: str, low: float, high: float) -> bool:
+    try:
+        return low <= float(raw) <= high
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_int_in(raw: str, low: int, high: int) -> bool:
+    try:
+        return low <= int(raw) <= high
+    except (TypeError, ValueError):
+        return False
+
+
 @app.post("/admin/settings")
 def admin_save_settings(
     request: Request,
@@ -1120,6 +1504,9 @@ def admin_save_settings(
     llm_local_only: str = Form("true"),
     notify_webhook_url: str = Form(""),
     notify_events: str = Form(""),
+    workspace_memory: str = Form(""),
+    workspace_cpus: str = Form(""),
+    workspace_pids: str = Form(""),
     restart_running: str = Form(""),
     csrf: str = Form(""),
 ):
@@ -1160,6 +1547,21 @@ def admin_save_settings(
         "notify_webhook_url": notify_webhook_url.strip(),
         "notify_events": ",".join(
             sorted({e.strip() for e in notify_events.split(",") if e.strip() in NOTIFY_EVENTS})
+        ),
+        "workspace_memory": (
+            workspace_memory.strip().lower()
+            if re.fullmatch(r"\d{1,6}(?:kb|mb|gb|k|m|g)?", workspace_memory.strip().lower())
+            else cfg.WORKSPACE_MEMORY
+        ),
+        "workspace_cpus": (
+            str(float(workspace_cpus))
+            if _is_float_in(workspace_cpus, 0.1, 64)
+            else str(cfg.WORKSPACE_CPUS)
+        ),
+        "workspace_pids": (
+            str(int(workspace_pids))
+            if _is_int_in(workspace_pids, 32, 1_000_000)
+            else str(cfg.WORKSPACE_PIDS)
         ),
     }
     db.save_settings(values)
@@ -1207,13 +1609,45 @@ def healthz(request: Request):
 # --------------------------------------------------------------------- idle loop
 
 
+def _activity_pass(app: FastAPI) -> None:
+    """OpenCode session activity keeps last_active fresh (spec 05).
+
+    One API round-trip per running container per cycle; failures are ignored.
+    """
+    docker_manager: DockerManager = app.state.manager
+    for workspace in db.list_projects():
+        if workspace["slug"] != "default":
+            continue
+        if docker_manager.status(workspace) != "running":
+            continue
+        try:
+            listed = docker_manager._opencode_api(workspace, "GET", "/api/session")
+        except Exception:
+            log.debug("opencode session probe failed for %s", workspace["container_name"])
+            continue
+        newest = 0.0
+        for session in listed.get("data", []):
+            stamp = (session.get("time") or {}).get("updated") or 0
+            newest = max(newest, float(stamp))
+        if newest <= 0:
+            continue
+        last = workspace["last_active"] or workspace["created_at"]
+        try:
+            last_dt = datetime.fromisoformat(last)
+        except (TypeError, ValueError):
+            last_dt = datetime.min.replace(tzinfo=timezone.utc)
+        session_dt = datetime.fromtimestamp(newest / 1000.0, tz=timezone.utc)
+        if session_dt > last_dt:
+            db.touch_project(int(workspace["id"]))
+
+
 def _idle_pass(app: FastAPI) -> None:
     settings = db.get_settings()
     try:
-        idle_minutes = int(settings.get("idle_minutes", "60"))
+        global_idle = int(settings.get("idle_minutes", cfg.IDLE_MINUTES))
     except ValueError:
-        idle_minutes = 60
-    if idle_minutes <= 0:
+        global_idle = 60
+    if global_idle <= 0:
         return
     docker_manager: DockerManager = app.state.manager
     now = datetime.now(timezone.utc)
@@ -1222,6 +1656,12 @@ def _idle_pass(app: FastAPI) -> None:
             continue  # extra projects share the default container
         if docker_manager.status(workspace) != "running":
             continue
+        # per-container grace: the default project's idle_minutes wins (spec 05)
+        idle_minutes = workspace["idle_minutes"]
+        if idle_minutes is None:
+            idle_minutes = global_idle
+        if idle_minutes <= 0:
+            continue  # 0 = never auto-stop
         try:
             cpu, net = docker_manager.activity(workspace)
         except Exception:
@@ -1229,7 +1669,13 @@ def _idle_pass(app: FastAPI) -> None:
         count = docker_manager.track_idle(workspace, cpu, net)
         if count < 3:
             continue
+        # the container stays up while ANY of the user's projects is active
+        # (a live preview or an OpenCode session touches that project's row)
         stamp = workspace["last_active"] or workspace["created_at"]
+        for other in db.list_projects(int(workspace["user_id"])):
+            other_stamp = other["last_active"] or other["created_at"]
+            if other_stamp and other_stamp > stamp:
+                stamp = other_stamp
         try:
             last = datetime.fromisoformat(stamp)
         except (TypeError, ValueError):
@@ -1260,9 +1706,13 @@ def _probe_pass(app: FastAPI) -> None:
         container = containers.get(int(project["user_id"]))
         if container is None or container["container_name"] not in running:
             continue
+        alive = False
         for port in docker_manager.preview_ports(project):
             ok, status_code, title = docker_manager.probe_preview(port["port"])
             db.record_probe(int(project["id"]), port["port"], ok, status_code, title)
+            alive = alive or ok
+        if alive:
+            db.touch_project(int(project["id"]))  # a live preview is activity (spec 05)
     db.prune_probes()
 
 
@@ -1337,10 +1787,71 @@ def _notify_pass(app: FastAPI) -> None:
                 db.mark_notified(key)
 
 
+JST = timezone(timedelta(hours=9))
+
+
+def _schedule_pass(app: FastAPI) -> None:
+    """Start stopped workspaces whose project says 'HH:MM' JST (spec 05).
+
+    Each (project, minute) fires at most once: auto_start_fired records the
+    attempt, so a failed start is not retried until the next scheduled minute.
+    """
+    docker_manager: DockerManager = app.state.manager
+    settings = db.get_settings()
+    now_jst = datetime.now(JST)
+    minute = now_jst.strftime("%H:%M")
+    stamp = now_jst.strftime("%Y-%m-%dT%H:%M")
+    for workspace in db.list_projects():
+        if workspace["slug"] != "default" or not workspace["auto_start"]:
+            continue
+        if workspace["auto_start"] != minute:
+            continue
+        if docker_manager.status(workspace) == "running":
+            continue
+        if db.auto_start_fired(int(workspace["id"]), stamp):
+            continue
+        db.mark_auto_start_fired(int(workspace["id"]), stamp)
+        limit = running_limit(settings)
+        running = docker_manager.running_workspaces()
+        if limit > 0 and len(running) >= limit:
+            db.audit("system", "start_blocked", f"auto_start limit {limit}")
+            continue
+        try:
+            docker_manager.start(workspace, settings, settings.get("public_host", ""))
+            provision_projects_no_request(app, workspace)
+            db.set_project_status(int(workspace["id"]), "running")
+            db.touch_project(int(workspace["id"]))
+            docker_manager.reset_idle(workspace)
+            db.audit("system", "auto_start", workspace["container_name"])
+        except Exception:
+            log.exception("auto_start failed for %s", workspace["container_name"])
+            db.set_project_status(int(workspace["id"]), "error")
+
+
+def provision_projects_no_request(app: FastAPI, workspace) -> None:
+    """provision_projects without a request (background passes)."""
+    docker_manager: DockerManager = app.state.manager
+    try:
+        for project in db.list_projects(int(workspace["user_id"])):
+            docker_manager.provision_project(workspace, project)
+        docker_manager.run_configure(workspace)
+    except Exception as exc:
+        log.warning("auto_start provisioning failed for %s: %s", workspace["container_name"], exc)
+
+
+def _stats_pass(app: FastAPI) -> None:
+    """Sample every managed container once per cycle (spec 07)."""
+    docker_manager: DockerManager = app.state.manager
+    samples = docker_manager.container_stats()
+    if samples:
+        db.record_container_stats(samples)
+    db.prune_container_stats()
+
+
 async def _idle_loop(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(60)
-        for pass_fn in (_idle_pass, _probe_pass, _notify_pass):
+        for pass_fn in (_idle_pass, _probe_pass, _activity_pass, _schedule_pass, _stats_pass, _notify_pass):
             try:
                 await asyncio.to_thread(pass_fn, app)
             except asyncio.CancelledError:

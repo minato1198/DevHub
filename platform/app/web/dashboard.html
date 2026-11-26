@@ -229,6 +229,32 @@
                 </form>
               {% endif %}
               <a class="button ghost small-btn" href="/projects/{{ card.project.id }}/export">書き出し</a>
+              <a class="button ghost small-btn" href="/projects/{{ card.project.id }}/env">環境変数</a>
+            </div>
+            <div class="row-settings">
+              <form method="post" action="/projects/{{ card.project.id }}/idle" class="inline setting-form">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <label class="mini-label">アイドル猶予
+                  <select name="idle_minutes" class="small-select">
+                    {% set cur = card.project.idle_minutes %}
+                    <option value="" {{ 'selected' if cur is none else '' }}>既定</option>
+                    <option value="30" {{ 'selected' if cur == 30 else '' }}>30分</option>
+                    <option value="60" {{ 'selected' if cur == 60 else '' }}>60分</option>
+                    <option value="120" {{ 'selected' if cur == 120 else '' }}>120分</option>
+                    <option value="0" {{ 'selected' if cur == 0 else '' }}>停止しない</option>
+                  </select>
+                </label>
+                <button type="submit" class="link">適用</button>
+              </form>
+              {% if card.project.slug == 'default' %}
+              <form method="post" action="/projects/{{ card.project.id }}/auto-start" class="inline setting-form">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <label class="mini-label">定時起動 (JST)
+                  <input type="time" name="auto_start" class="small-input" value="{{ card.project.auto_start or '' }}">
+                </label>
+                <button type="submit" class="link">保存</button>
+              </form>
+              {% endif %}
             </div>
           </td>
         </tr>

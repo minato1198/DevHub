@@ -23,6 +23,15 @@
       <label>同時起動の上限（0で無制限）
         <input type="number" name="max_running_workspaces" min="0" max="64" value="{{ settings.max_running_workspaces }}">
       </label>
+      <label>メモリ上限（デフォルト・例 2560m）
+        <input type="text" name="workspace_memory" value="{{ settings.workspace_memory }}" pattern="\d{1,6}(kb|mb|gb|k|m|g)?" placeholder="2560m">
+      </label>
+      <label>CPU 上限（デフォルト）
+        <input type="number" name="workspace_cpus" step="0.1" min="0.1" max="64" value="{{ settings.workspace_cpus }}">
+      </label>
+      <label>プロセス上限（デフォルト）
+        <input type="number" name="workspace_pids" min="32" max="1000000" value="{{ settings.workspace_pids }}">
+      </label>
     </div>
     <p class="hint">OpenCode とプレビューの URL に使うホストです。空の場合はポータルへのアクセスホストを使います（空のときに自動でセッション Cookie を発行するのはプライベートIPか <code>localhost</code> だけ。Host ヘッダ偽装でワンタイムトークンを外部へ流さないためです）。WSL が mirrored モードなら portproxy は不要です（<code>scripts/devhub-network.ps1</code>）。同時起動の上限を超えたワークスペースの起動は拒否されます（停止中の分は含みません）。</p>
   </section>

@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}環境変数 — {{ card_project.name }}{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>環境変数 — プロジェクト <code>{{ card_project.slug }}</code></h2>
+  <p class="muted">
+    値はこのページにも監査ログにも平文では出ません。保存された値は portal.db に平文で置かれ、
+    コンテナ起動時にそのまま注入されます。1コンテナを共有するユーザーの全プロジェクトの env が
+    同じ環境に入るため、プロジェクト固有の名前(例 <code>KAKEIBO_DB_URL</code>)を使ってください。
+    変更は次回以降のコンテナ再作成で反映されます。「今すぐ反映」を選ぶと今すぐ再起動します(開発サーバーが落ちます)。
+  </p>
+  <table class="table">
+    <thead><tr><th>キー</th><th>値</th><th>更新</th><th></th></tr></thead>
+    <tbody>
+      {% for row in env_rows %}
+      <tr>
+        <td class="mono">{{ row.key }}</td>
+        <td class="mono">{{ row.mask }}</td>
+        <td class="muted small">{{ row.updated_at }}</td>
+        <td>
+          <form method="post" action="/projects/{{ card_project.id }}/env/delete" class="inline"
+                onsubmit="return confirm('{{ row.key }} を削除しますか?');">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="key" value="{{ row.key }}">
+            <label class="mini-label"><input type="checkbox" name="apply_now" value="1"> 今すぐ反映</label>
+            <button type="submit" class="ghost danger small-btn">削除</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="muted">まだ環境変数はありません。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h3>追加 / 更新</h3>
+  <form method="post" action="/projects/{{ card_project.id }}/env">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="form-grid">
+      <label>キー (大文字英数字と _)
+        <input type="text" name="key" placeholder="WEATHER_API_KEY" required maxlength="64">
+      </label>
+      <label>値 (再入力方式 — 既存の値は表示されません)
+        <input type="text" name="value" required maxlength="4096">
+      </label>
+    </div>
+    <label class="mini-label"><input type="checkbox" name="apply_now" value="1"> 今すぐ反映(コンテナを再起動)</label>
+    <button type="submit" class="primary">保存</button>
+  </form>
+  <p><a href="/">ダッシュボードに戻る</a></p>
+</section>
+{% endblock %}
