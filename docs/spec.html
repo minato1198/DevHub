@@ -229,9 +229,9 @@ footer .wrap{display:block;padding-bottom:0}
       <rect class="box" x="500" y="146" width="210" height="92"/>
       <text class="t" x="512" y="166">devhub-ws-&lt;user&gt;</text>
       <text class="s" x="512" y="183">devhub/&lt;template&gt;:latest</text>
-      <text class="s" x="512" y="199">4096→30000 5173→30001</text>
-      <text class="s" x="512" y="215">8000→30002  mem 2560m</text>
-      <text class="s" x="512" y="231">cpus 1.5  pids 1024</text>
+      <text class="s" x="512" y="199">4096→30000 30001→30001</text>
+      <text class="s" x="512" y="215">30002→30002 … 30009→30009</text>
+      <text class="s" x="512" y="231">mem 2560m cpus 1.5 pids 1024</text>
 
       <rect class="box img" x="500" y="252" width="210" height="46"/>
       <text class="t" x="512" y="270">devhub-ws-&lt;user&gt;-&lt;sidecar&gt;</text>
@@ -361,7 +361,7 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
   <p>イメージの更新や LLM 設定の変更は、既存コンテナには反映されない。portal は「今この瞬間に起動するならできる仕様」をハッシュして、コンテナのラベル <code>devhub.config</code> と比べる。違えばその場で作り直す。これが「イメージは常に latest なのに古い環境が残る」問題の対策になっている。</p>
   <pre><code>指紋 = sha256(json({
   image:    イメージID (template.image),
-  ports:    { "5173/tcp": 30001, … },        # container ポート → ホストポート
+  ports:    { "30001/tcp": 30001, … },       # container ポート → ホストポート (1〜9 帯を同番号で公開)
   env:      仕様を決める環境変数 (表示専用の DEVHUB_* は除外),
   memory:   WORKSPACE_MEMORY,  cpus: WORKSPACE_CPUS,  pids: WORKSPACE_PIDS,
   sidecars: [ { name, image(イメージID), env, command,
@@ -442,18 +442,17 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
 <section id="s4">
   <h2><span class="n">4</span>ネットワークとポート</h2>
   <p>ユーザーごとに専用 bridge ネットワーク (<code>devhub-net-&lt;user&gt;</code>、実測 <code>172.31.1.0/24</code>) を作り、sidecar はその中に <code>aliases=[sidecar名]</code> で入る。本体は sidecar を <code>&lt;sidecar名&gt;:port</code> で呼べる。異なるユーザーのコンテナは同じネットワークに属さない。</p>
-  <p>ホスト側への公開はポートマッピングだけ。slot ごとに10ポートの帯を割り当て、テンプレートの <code>offset</code> 順に並べる。</p>
+  <p>ホスト側への公開はポートマッピングだけ。slot ごとに10ポートの帯を割り当て、offset 1〜9 はコンテナ内でもホスト側でも同じ番号で公開する (spec 13.3)。スターターの Makefile は <code>devhub-port &lt;名前&gt;</code> でその番号を受け取る。</p>
   <pre><code>host_port = base_port + offset        base_port = 30000 + (slot - 1) * 10</code></pre>
   <div class="tw">
     <table>
-    <caption>slot 1 (admin) の実測値 — docker inspect</caption>
+    <caption>slot 1 (admin) の公開ポート — docker inspect</caption>
     <thead><tr><th>テンプレート</th><th>コンテナ内</th><th>offset</th><th>ホスト側</th><th>用途</th></tr></thead>
     <tbody>
       <tr><td>react-vite-fastapi</td><td class="num">4096</td><td class="num">0</td><td class="num">30000</td><td>OpenCode サーバー</td></tr>
-      <tr><td>react-vite-fastapi</td><td class="num">5173</td><td class="num">1</td><td class="num">30001</td><td>Vite dev server</td></tr>
-      <tr><td>react-vite-fastapi</td><td class="num">8000</td><td class="num">2</td><td class="num">30002</td><td>FastAPI</td></tr>
-      <tr><td>fastapi</td><td class="num">8000</td><td class="num">1</td><td class="num">30001</td><td>FastAPI</td></tr>
-      <tr><td>nextjs</td><td class="num">3000</td><td class="num">1</td><td class="num">30001</td><td>Next.js</td></tr>
+      <tr><td>react-vite-fastapi</td><td class="num">30001</td><td class="num">1</td><td class="num">30001</td><td>Vite dev server (<code>devhub-port Web</code>)</td></tr>
+      <tr><td>react-vite-fastapi</td><td class="num">30002</td><td class="num">2</td><td class="num">30002</td><td>FastAPI (<code>devhub-port API</code>)</td></tr>
+      <tr><td>(他のプロジェクト)</td><td class="num">30003-30009</td><td class="num">3-9</td><td class="num">同番号</td><td>プレビュープール (空いていればどのプロジェクトでも使用)</td></tr>
     </tbody>
     </table>
   </div>
@@ -1010,6 +1009,35 @@ CREATE TABLE preview_probes (
     <li><code>probe_down</code> は up→down への転落のみ通知する (直近 2 回のプローブ比較)。停止中コンテナの down は「ユーザーが止めた」であって異常ではないため、稼働中ワークスペースのポートだけ通知し、アーカイブ済み・停止中はキーを記録してスキップする。</li>
     <li>Webhook URL は API キーを内包しうるため監査ログにもログにも記録しない (失敗は例外情報のみ log warning)。</li>
   </ul>
+  <h3 id="s13-13"><span class="n">13.13</span>スマートアイドル停止とスケジュール (spec 05)</h3>
+  <ul>
+    <li>活動検知は 2 系統 (60 秒周期): <code>_probe_pass</code> がプレビューポートを実測して 200 応答なら <code>last_active</code> を更新、<code>_activity_pass</code> が OpenCode の <code>GET /api/session</code> 最新更新時刻が <code>last_active</code> より新しければ更新。ユーザーの全プロジェクトの <code>last_active</code> のうち最も新しいものがコンテナの活動時刻になる。</li>
+    <li>アイドル判定: <code>track_idle</code> が 60 秒周期で CPU 使用率 2% 未満かつコンテナネットワーク増分 64 KB 未満の周期が<strong>3 回連続</strong>した候補に限り、さらに <code>last_active</code> から <code>idle_minutes</code> 分以上経過していれば停止する。増分の閾値はポータル自身の周期プローブ (OpenCode セッション一覧 + プレビュー実測、約 10〜40 KB) の上にある。トラフィック (プレビュー 200・OpenCode 更新) は連続回数をリセットするため、ビルド中の長い CPU 使用や短い休憩は停止を避けられる。</li>
+    <li>プロジェクト別上書き: <code>projects.idle_minutes</code> (NULL = 設定のグローバル値、0 = 停止しない)。コンテナ単位の判定なので default プロジェクトの値が効く。ダッシュボードのセレクト (既定 / 停止しない / 30 / 60 / 120 分) から変更し、監査に <code>set_project_idle</code> を残す。</li>
+    <li>毎日起動スケジュール: <code>projects.auto_start</code> = "HH:MM" (JST、NULL で無効、default プロジェクトのみ)。<code>_schedule_pass</code> が該当分の周期で起動する。発火は (プロジェクト, 分) につき 1 回 (<code>auto_start_fired</code> 表、1 日保持) で、失敗を毎分繰り返さない。同時起動上限を超える場合は <code>start_blocked</code> を監査して見送る。起動後は <code>provision_projects</code> で各プロジェクトの <code>.devhub.json</code>・AGENTS.md を書き直す。</li>
+  </ul>
+
+  <h3 id="s13-14"><span class="n">13.14</span>プロジェクト環境変数 (spec 06)</h3>
+  <ul>
+    <li><code>project_env(project_id, key, value, updated_at)</code> 表。key は大文字に正規化し <code>[A-Z_][A-Z0-9_]*</code> だけ受け取る。値は DB に平文で入り、画面ではマスク表示 (先頭 4 文字のみ)。</li>
+    <li>注入はコンテナ作成時: そのユーザーの全プロジェクトの env を <code>project_env_map(user_id)</code> でマージして docker env にする (同居コンテナ 1 つのため、プロジェクト間の env も同居する)。テンプレートの env・LLM_* 設定より後から上書き。</li>
+    <li>env は設定指紋 (fingerprint) の一部なので、保存後の次回起動時の再作成で反映される。保存だけでは稼働中の開発サーバーを落とさない。即時反映したいときだけフォームの「今すぐ適用」で再起動 (<code>restart_for_env</code> を監査)。</li>
+    <li>AGENTS.md は env の<strong>キー一覧</strong>だけをプロジェクト情報として列挙する (値は書かない)。スターター展開・復元・ポート変更のたびに AGENTS.md は書き直される。</li>
+  </ul>
+
+  <h3 id="s13-15"><span class="n">13.15</span>リソース監視とユーザー別制限 (spec 07)</h3>
+  <ul>
+    <li><code>_stats_pass</code> が 60 秒ごとに管理対象コンテナ (devhub ラベル) 全部の <code>docker stats</code> 相当 (CPU%・メモリ使用/上限・プロセス数) を <code>container_stats</code> に採り、48 時間より古い行を削除する。</li>
+    <li><code>GET /admin/resources</code> (管理者): コンテナごとの最新値・24 時間のピーク・CPU スパークライン・稼働時長を表示する。</li>
+    <li>ユーザー別制限: <code>users.mem_limit / cpus / pids</code> 列 (NULL = グローバル設定 <code>workspace_memory / workspace_cpus / workspace_pids</code> にフォールバック)。ユーザー管理画面から設定し、監査に <code>set_user_limits</code> を残す。制限はコンテナ作成時に適用 (<code>mem_limit</code>・<code>nano_cpus</code>・<code>pids_limit</code>) なので、変更の反映は次回起動時の再作成。</li>
+  </ul>
+
+  <h3 id="s13-16"><span class="n">13.16</span>テンプレート管理 (spec 08)</h3>
+  <ul>
+    <li><code>templates(id, spec JSON, updated_at)</code> 表。<code>load_templates()</code> は <code>templates/*/template.json</code> を読み、同じ id の DB 行で<strong>上書き</strong>する。ファイルが種、DB が編集版で、DB 行を削除するとファイル由来の定義に戻る。</li>
+    <li><code>GET/POST /admin/templates</code> (管理者): 一覧 (ports・必要ポート数・使用プロジェクト数・出所 DB/file) と追加・編集フォーム。<code>validate_spec()</code> が id 書式、ports 必須、offset 0 (OpenCode) ちょうど 1 個、offset 1〜<code>WORKSPACE_SLOT_STRIDE-1</code> 以内と重複なし、image 文字セット、sidecars の name を検証し、違反は日本語エラーとしてフォームに戻す。</li>
+    <li>使用中 (プロジェクト 1 件以上) のテンプレートは削除できない。保存・削除は <code>templates_map</code> を再読込し、監査に <code>save_template</code> / <code>delete_template</code> を残す。既存ワークスペースへの反映は次回起動時の再作成時 (指紋にテンプレートが含まれるため)。新しいイメージ名を使うには host 側でビルドが必要。</li>
+  </ul>
 </section>
 
 </main>
@@ -1017,7 +1045,7 @@ CREATE TABLE preview_probes (
 
 <footer>
   <div class="wrap">
-    根拠: platform/app/{main,db,docker_manager,config,templates_repo}.py・base/{Dockerfile,start.sh,start-dev.sh,configure.py,devhub-port}・workspace/Dockerfile・templates/*/template.json・compose.platform.yaml、および devhub-ws-admin の docker inspect とコンテナ内実測 (2026-11-25 の作業ツリー)。
+    根拠: platform/app/{main,db,docker_manager,config,templates_repo}.py・base/{Dockerfile,start.sh,start-dev.sh,configure.py,devhub-port}・workspace/Dockerfile・templates/*/template.json・compose.platform.yaml、および devhub-ws-admin の docker inspect とコンテナ内実測 (2026-11-26 の作業ツリー)。
   </div>
 </footer>
 
