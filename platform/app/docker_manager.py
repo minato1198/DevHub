@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import logging
 import re
@@ -17,6 +18,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 import docker
@@ -512,6 +514,83 @@ class DockerManager:
         except (NotFound, APIError, DockerException) as exc:
             log.warning("could not remove %s: %s", directory, exc)
 
+    # ------------------------------------------------------------- git (spec 03)
+
+    def git_status(self, ws, project) -> dict | None:
+        """Branch, last commit and dirty flag of a project repo in one exec.
+
+        None when the directory has no usable git repo (or git hangs: the
+        in-container `timeout` cuts it off and the cache stays shown).
+        """
+        directory = shlex.quote(self.project_directory(project))
+        script = (
+            f"cd {directory} && if [ -d .git ]; then"
+            " timeout 10 git symbolic-ref --short -q HEAD 2>/dev/null || timeout 10 git rev-parse --abbrev-ref HEAD 2>/dev/null; echo ---;"
+            " timeout 10 git log -1 --format='%h %ct' 2>/dev/null; echo ---;"
+            " timeout 10 git status --porcelain=v1 2>/dev/null | head -n 1; fi"
+        )
+        try:
+            container = self.client.containers.get(ws["container_name"])
+            result = container.exec_run(["bash", "-lc", script], user="dev", demux=False)
+        except (NotFound, APIError, DockerException) as exc:
+            log.warning("git_status for %s failed: %s", project["slug"], exc)
+            return None
+        lines = (result.output or b"").decode("utf-8", "replace").split("---")
+        if result.exit_code != 0 or not lines or not lines[0].strip():
+            return None
+        branch = lines[0].strip()
+        commit_hash: str | None = None
+        committed_at: str | None = None
+        if len(lines) > 1 and lines[1].strip():
+            parts = lines[1].strip().split()
+            commit_hash = parts[0]
+            if len(parts) > 1:
+                try:
+                    committed_at = datetime.fromtimestamp(
+                        int(parts[1]), tz=timezone.utc
+                    ).replace(microsecond=0).isoformat()
+                except ValueError:
+                    committed_at = None
+        dirty = len(lines) > 2 and bool(lines[2].strip())
+        return {"branch": branch, "hash": commit_hash, "committed_at": committed_at, "dirty": dirty}
+
+    def create_bundle(self, ws, project) -> bytes:
+        """`git bundle --all` of the project repo, returned as bytes (spec 03)."""
+        directory = shlex.quote(self.project_directory(project))
+        tmp = shlex.quote(f"/tmp/devhub-bundle-{project['slug']}.bundle")
+        container = self.client.containers.get(ws["container_name"])
+        result = container.exec_run(
+            ["bash", "-lc", f"timeout 60 git -C {directory} bundle create {tmp} --all"],
+            user="dev",
+            demux=True,
+        )
+        if result.exit_code != 0:
+            stderr = result.output[1] if isinstance(result.output, tuple) and len(result.output) > 1 else b""
+            raise WorkspaceError(
+                f"git bundle failed: {(stderr or b'').decode('utf-8', 'replace')[:300]}"
+            )
+        try:
+            stream, _stat = self.client.api.get_archive(container.id, f"/tmp/devhub-bundle-{project['slug']}.bundle")
+            payload = b"".join(stream)
+        except (NotFound, APIError, DockerException) as exc:
+            raise WorkspaceError(f"could not fetch the bundle: {exc}") from exc
+        finally:
+            try:
+                container.exec_run(["bash", "-lc", f"rm -f {tmp}"], user="dev", demux=False)
+            except (NotFound, APIError, DockerException):
+                pass
+        try:
+            tar = tarfile.open(fileobj=io.BytesIO(payload))
+            member = next((m for m in tar.getmembers() if m.isfile()), None)
+            data = tar.extractfile(member).read() if member else b""
+        except (tarfile.TarError, OSError) as exc:
+            raise WorkspaceError(f"could not read the bundle file: {exc}") from exc
+        if not data.startswith(b"# v2 git bundle"):
+            raise WorkspaceError("bundle file is not a git bundle")
+        if len(data) > IMPORT_MAX_BYTES:
+            raise WorkspaceError(f"bundle is larger than {IMPORT_MAX_BYTES // (1024 * 1024)} MiB")
+        return data
+
     # ------------------------------------------------------- export / import
 
     def export_archive(self, ws, project):
@@ -545,31 +624,37 @@ class DockerManager:
                 "export tar for %s exited %s", project["slug"], info.get("ExitCode")
             )
 
+    def _stage_upload(self, container, host_path, payload_name: str) -> None:
+        """Put the spooled upload at IMPORT_TMP/<payload_name> inside the container.
+
+        The upload is wrapped in a single-member tar so the daemon can only
+        ever create the payload file itself.
+        """
+        mkdir = container.exec_run(
+            ["bash", "-lc", f"mkdir -p {shlex.quote(IMPORT_TMP)}"], user="dev", demux=False
+        )
+        if mkdir.exit_code != 0:
+            raise WorkspaceError("could not prepare the import scratch directory")
+        wrapper_path = f"{host_path}.wrapper.tar"
+        with tarfile.open(wrapper_path, "w") as wrapper:
+            wrapper.add(str(host_path), arcname=payload_name)
+        try:
+            with open(wrapper_path, "rb") as handle:
+                self.client.api.put_archive(container.id, IMPORT_TMP, handle)
+        except (APIError, DockerException) as exc:
+            raise WorkspaceError(f"could not stage the upload: {exc}") from exc
+
     def import_archive(self, ws, project, host_path) -> None:
         """Validate and extract an uploaded tar.gz into the project directory (spec 01).
 
-        The upload is wrapped in a single-member tar so the daemon can only
-        ever create the payload file itself; the archive's own entries are
-        listed and rejected if unsafe before anything is extracted.
+        The archive's own entries are listed and rejected if unsafe before
+        anything is extracted.
         """
         container = self.client.containers.get(ws["container_name"])
         payload_name = "payload.tar.gz"
         payload = f"{IMPORT_TMP}/{payload_name}"
-        wrapper_path = f"{host_path}.wrapper.tar"
         try:
-            # put_archive extracts into an existing path: make the scratch dir first.
-            mkdir = container.exec_run(
-                ["bash", "-lc", f"mkdir -p {shlex.quote(IMPORT_TMP)}"], user="dev", demux=False
-            )
-            if mkdir.exit_code != 0:
-                raise WorkspaceError("could not prepare the import scratch directory")
-            with tarfile.open(wrapper_path, "w") as wrapper:
-                wrapper.add(str(host_path), arcname=payload_name)
-            try:
-                with open(wrapper_path, "rb") as handle:
-                    self.client.api.put_archive(container.id, IMPORT_TMP, handle)
-            except (APIError, DockerException) as exc:
-                raise WorkspaceError(f"could not stage the upload: {exc}") from exc
+            self._stage_upload(container, host_path, payload_name)
 
             listing = self._exec_text(container, ["bash", "-lc", f"tar tzvf {payload}"])
             self._validate_tar_listing(listing)
@@ -592,7 +677,41 @@ class DockerManager:
                 )
             except (NotFound, APIError, DockerException):
                 pass
-            Path(wrapper_path).unlink(missing_ok=True)
+            Path(f"{host_path}.wrapper.tar").unlink(missing_ok=True)
+
+    def import_bundle(self, ws, project, host_path) -> None:
+        """Restore a project directory from an uploaded git bundle (spec 03).
+
+        `git clone` creates the target directory itself, so the caller must
+        have removed the provisioned starter first.
+        """
+        container = self.client.containers.get(ws["container_name"])
+        payload = f"{IMPORT_TMP}/payload.bundle"
+        try:
+            self._stage_upload(container, host_path, "payload.bundle")
+            head = self._exec_text(container, ["bash", "-lc", f"head -c 15 {payload}"])
+            if not head.startswith("# v2 git bundle"):
+                raise WorkspaceError("アップロードされたファイルは git バンドルではありません。")
+            directory = shlex.quote(self.project_directory(project))
+            parent = shlex.quote(str(PurePosixPath(self.project_directory(project)).parent))
+            result = container.exec_run(
+                ["bash", "-lc", f"mkdir -p {parent} && timeout 60 git clone --quiet {payload} {directory}"],
+                user="dev",
+                demux=True,
+            )
+            if result.exit_code != 0:
+                stderr = result.output[1] if isinstance(result.output, tuple) and len(result.output) > 1 else b""
+                raise WorkspaceError(
+                    f"バンドルの復元に失敗しました: {(stderr or b'').decode('utf-8', 'replace')[:300]}"
+                )
+        finally:
+            try:
+                container.exec_run(
+                    ["bash", "-lc", f"rm -rf {shlex.quote(IMPORT_TMP)}"], user="dev", demux=False
+                )
+            except (NotFound, APIError, DockerException):
+                pass
+            Path(f"{host_path}.wrapper.tar").unlink(missing_ok=True)
 
     def _exec_text(self, container, command: list[str]) -> str:
         result = container.exec_run(command, user="dev", demux=False)

@@ -106,8 +106,8 @@
   <form method="post" action="/projects/import" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="form-grid">
-      <label class="span-2">書き出しファイル(tar.gz・200 MiB まで)
-        <input type="file" name="file" accept=".tar.gz,.tgz,application/gzip" required>
+      <label class="span-2">書き出しファイル(tar.gz・.bundle・200 MiB まで)
+        <input type="file" name="file" accept=".tar.gz,.tgz,.bundle,application/gzip" required>
       </label>
       <label>名前
         <input name="name" placeholder="例: 家計簿アプリ(復元)">
@@ -155,7 +155,15 @@
             <span class="pslug">{{ card.project.slug }}</span>
           </td>
           <td>{{ card.template.name }}</td>
-          <td class="dir">{{ card.directory }}</td>
+          <td class="dir">{{ card.directory }}
+            {% if card.git %}
+            <div class="gitline">{{ card.git.branch }}{% if card.git.hash %} @ {{ card.git.hash }} ({{ card.git.ago }}){% endif %}
+              {% if card.git.dirty %}<span class="badge warn">未コミット</span>{% endif %}
+            </div>
+            {% else %}
+            <div class="gitline muted">git なし</div>
+            {% endif %}
+          </td>
           <td>
             {% if archived %}
               <span class="muted small">ポート帯を返却</span>
@@ -205,6 +213,9 @@
                   <input type="hidden" name="csrf" value="{{ csrf }}">
                   <button type="submit" class="ghost small-btn">復元</button>
                 </form>
+                {% if card.project.bundle_path %}
+                <a class="button ghost small-btn" href="/projects/{{ card.project.id }}/bundle">バンドル</a>
+                {% endif %}
                 {% else %}
                 <form method="post" action="/projects/{{ card.project.id }}/archive" class="inline">
                   <input type="hidden" name="csrf" value="{{ csrf }}">

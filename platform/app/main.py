@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from docker.errors import DockerException, NotFound
@@ -188,6 +188,8 @@ def project_cards(request: Request, user) -> list[dict]:
     """
     docker_manager = manager(request)
     host = public_host(request)
+    workspace = db.get_default_project(user["id"])
+    container_running = bool(workspace) and docker_manager.status(workspace) == "running"
     cards = []
     for project in db.list_projects(user["id"], include_archived=True):
         template = request.app.state.templates_map.get(project["template_id"], {})
@@ -220,9 +222,51 @@ def project_cards(request: Request, user) -> list[dict]:
                 "template": template,
                 "directory": docker_manager.project_directory(project),
                 "previews": previews,
+                "git": _project_git(docker_manager, workspace, project, container_running),
             }
         )
     return cards
+
+
+def _project_git(docker_manager: DockerManager, workspace, project, container_running: bool) -> dict | None:
+    """Git line for a dashboard row (spec 03).
+
+    Running containers get one fresh exec per project; anything else shows
+    the last cached snapshot. None renders as「git なし」and never breaks
+    the dashboard.
+    """
+    fresh = None
+    if project["archived_at"] is None and container_running and workspace:
+        fresh = docker_manager.git_status(workspace, project)
+        if fresh is not None:
+            db.record_git_status(
+                int(project["id"]),
+                fresh["branch"],
+                fresh["hash"],
+                fresh["committed_at"],
+                fresh["dirty"],
+            )
+    if fresh is not None:
+        fresh["ago"] = _humanize_age(fresh["committed_at"])
+        return fresh
+    if project["git_branch"] is None:
+        return None
+    return {
+        "branch": project["git_branch"],
+        "hash": project["git_hash"],
+        "committed_at": project["git_committed_at"],
+        "dirty": bool(project["git_dirty"]),
+        "ago": _humanize_age(project["git_committed_at"]),
+    }
+
+
+def _humanize_age(stamp: str | None) -> str:
+    minutes = _minutes_since(stamp)
+    if minutes < 60:
+        return f"{minutes}分前"
+    if minutes < 24 * 60:
+        return f"{minutes // 60}時間前"
+    return f"{minutes // (24 * 60)}日前"
 
 
 def manager(request: Request) -> DockerManager:
@@ -635,12 +679,54 @@ def project_archive(request: Request, project_id: int, csrf: str = Form("")):
     check_csrf(request, csrf)
     user = require_user(request)
     project = owned_project(request, user, project_id)
+    workspace = db.get_default_project(int(project["user_id"]))
     try:
         db.archive_project(project_id)
     except ValueError as exc:
         return render(request, "error.html", title="アーカイブできません", detail=str(exc), back="/")
+    # The archive gets substance: keep a git bundle (spec 03). A bundle
+    # failure never blocks the archive itself.
+    note = "（git バンドル保存済み）"
+    if workspace and manager(request).status(workspace) == "running":
+        try:
+            data = manager(request).create_bundle(workspace, project)
+            bundle_dir = cfg.DATA_DIR / "bundles" / str(project_id)
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            bundle = bundle_dir / f"{project['slug']}-{stamp}.bundle"
+            bundle.write_bytes(data)
+            db.set_bundle_path(project_id, str(bundle))
+        except (WorkspaceError, NotFound, DockerException, OSError) as exc:
+            log.warning("bundle for %s failed: %s", project["slug"], exc)
+            note = "（git バンドルは保存できませんでした）"
     db.audit(user["username"], "archive_project", project["slug"])
-    return RedirectResponse("/?msg=プロジェクトをアーカイブしました", status_code=303)
+    return RedirectResponse(f"/?msg=プロジェクトをアーカイブしました{note}", status_code=303)
+
+
+@app.get("/projects/{project_id}/bundle")
+def project_bundle(request: Request, project_id: int):
+    """Download the git bundle saved at archive time (spec 03).
+
+    `git clone <file>.bundle` restores the full history anywhere.
+    """
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    path = project["bundle_path"]
+    if not path or not Path(path).is_file():
+        return render(
+            request,
+            "error.html",
+            title="バンドルがありません",
+            detail="このプロジェクトのアーカイブ時に git バンドルが保存されていません。",
+            back="/",
+        )
+    db.audit(user["username"], "download_bundle", project["slug"])
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=Path(path).name,
+        headers={"Content-Disposition": f'attachment; filename="{Path(path).name}"'},
+    )
 
 
 @app.post("/projects/{project_id}/restore")
@@ -714,7 +800,7 @@ def project_import(
     template_id: str = Form(""),
     csrf: str = Form(""),
 ):
-    """Create a new project from an uploaded tar.gz (spec 01).
+    """Create a new project from an uploaded tar.gz or git bundle (spec 01, 03).
 
     Never overwrites an existing project: the slug is validated and allocated
     like any other create. A failed extraction rolls the project back.
@@ -734,7 +820,7 @@ def project_import(
     if template_id not in request.app.state.templates_map:
         raise HTTPException(status_code=400, detail="unknown template")
     if file is None:
-        return render(request, "error.html", title="復元できません", detail="tar.gz ファイルを選択してください。", back="/")
+        return render(request, "error.html", title="復元できません", detail="tar.gz または .bundle ファイルを選択してください。", back="/")
     workspace = db.get_default_project(user["id"])
     if not workspace or manager(request).status(workspace) != "running":
         return render(
@@ -745,12 +831,13 @@ def project_import(
             back="/",
         )
 
+    is_bundle = (file.filename or "").lower().endswith(".bundle")
     token = secrets.token_hex(8)
     # Scratch must stay on the portal's local fs: /data is a Windows bind
     # mount (drvfs), and a file written there is not reliably readable by a
     # second open in the same request — tarfile saw a 0-byte member.
     tmpdir = tempfile.mkdtemp(prefix="devhub-import-")
-    spool = Path(tmpdir) / f"{token}.tar.gz"
+    spool = Path(tmpdir) / f"{token}{'bundle' if is_bundle else '.tar.gz'}"
     size = 0
     try:
         with spool.open("wb") as out:
@@ -784,7 +871,12 @@ def project_import(
         docker_manager = manager(request)
         try:
             docker_manager.provision_project(workspace, project)
-            docker_manager.import_archive(workspace, project, spool)
+            if is_bundle:
+                # git clone creates the directory itself: drop the starter copy.
+                docker_manager.remove_project_directory(workspace, project)
+                docker_manager.import_bundle(workspace, project, spool)
+            else:
+                docker_manager.import_archive(workspace, project, spool)
             # The archive may carry an old .devhub.json: rewrite portal-owned
             # files so ports and AGENTS.md match this portal's allocation.
             docker_manager.provision_project(workspace, project)

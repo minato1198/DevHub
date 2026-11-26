@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 import secrets
+import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from . import auth
 from .config import settings as cfg
@@ -14,6 +16,7 @@ from .config import settings as cfg
 # v2: projects table, several rows per user, preview port block per project.
 # v3: shared-container model — only the default project row carries the
 #     container/network/volume names; extra projects ride on it (NULL columns).
+#     Also the git status cache and bundle_path columns (spec 03).
 SCHEMA_VERSION = 3
 
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
@@ -51,6 +54,11 @@ CREATE TABLE IF NOT EXISTS projects (
     last_active       TEXT,
     archived_at       TEXT,
     created_at        TEXT    NOT NULL,
+    git_branch        TEXT,
+    git_hash          TEXT,
+    git_committed_at  TEXT,
+    git_dirty         INTEGER,
+    bundle_path       TEXT,
     UNIQUE(user_id, slug)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS projects_active_port
@@ -114,6 +122,7 @@ def init() -> None:
         conn.executescript(SCHEMA)
         _migrate(conn)
         _migrate_shared_container(conn)
+        _migrate_git_columns(conn)
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -217,6 +226,23 @@ def _migrate_shared_container(conn: sqlite3.Connection) -> None:
            ON projects(port_start) WHERE archived_at IS NULL"""
     )
     conn.execute("COMMIT")
+
+
+def _migrate_git_columns(conn: sqlite3.Connection) -> None:
+    """v3 (spec 03): git status cache + bundle_path on projects.
+
+    Idempotent: adds only the columns that are still missing.
+    """
+    existing = {c[1] for c in conn.execute("PRAGMA table_info(projects)").fetchall()}
+    for column, kind in (
+        ("git_branch", "TEXT"),
+        ("git_hash", "TEXT"),
+        ("git_committed_at", "TEXT"),
+        ("git_dirty", "INTEGER"),
+        ("bundle_path", "TEXT"),
+    ):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE projects ADD COLUMN {column} {kind}")
 
 
 def bootstrap() -> str | None:
@@ -522,6 +548,25 @@ def touch_project(project_id: int) -> None:
         )
 
 
+def record_git_status(
+    project_id: int, branch: str | None, commit_hash: str | None,
+    committed_at: str | None, dirty: bool | None,
+) -> None:
+    """Cache the last git snapshot so stopped projects still show something."""
+    with connect() as conn:
+        conn.execute(
+            """UPDATE projects
+               SET git_branch = ?, git_hash = ?, git_committed_at = ?, git_dirty = ?
+               WHERE id = ?""",
+            (branch, commit_hash, committed_at, None if dirty is None else int(dirty), project_id),
+        )
+
+
+def set_bundle_path(project_id: int, path: str | None) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE projects SET bundle_path = ? WHERE id = ?", (path, project_id))
+
+
 def archive_project(project_id: int) -> None:
     with connect() as conn:
         project = conn.execute("SELECT slug FROM projects WHERE id = ?", (project_id,)).fetchone()
@@ -562,13 +607,19 @@ def restore_project(project_id: int) -> int:
 
 def delete_project_row(project_id: int) -> None:
     with connect() as conn:
-        project = conn.execute("SELECT slug FROM projects WHERE id = ?", (project_id,)).fetchone()
+        project = conn.execute("SELECT slug, bundle_path FROM projects WHERE id = ?", (project_id,)).fetchone()
         if project is None:
             raise ValueError("unknown project")
         if project["slug"] == "default":
             raise ValueError("the default project cannot be deleted")
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         _audit(conn, "portal", "delete_project", str(project_id))
+    # Bundles live under DATA_DIR/bundles/<id>/ — portal-owned paths only.
+    if project["bundle_path"]:
+        bundle = Path(project["bundle_path"])
+        bundle.unlink(missing_ok=True)
+        if bundle.parent != cfg.DATA_DIR / "bundles":
+            shutil.rmtree(bundle.parent, ignore_errors=True)
 
 
 # ----------------------------------------------------------------- preview probes

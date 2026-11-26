@@ -197,6 +197,7 @@ footer .wrap{display:block;padding-bottom:0}
     <li class="sub"><a href="#s13-8">13.8 段階導入</a></li>
     <li class="sub"><a href="#s13-9">13.9 制約</a></li>
     <li class="sub"><a href="#s13-10">13.10 バックアップ書き出し・復元</a></li>
+    <li class="sub"><a href="#s13-11">13.11 git 状態表示とバンドルアーカイブ</a></li>
   </ol>
 </nav>
 
@@ -936,6 +937,11 @@ dev:
   last_active       TEXT,
   archived_at       TEXT,
   created_at        TEXT NOT NULL,
+  git_branch        TEXT,                     -- 表示専用のキャッシュ (spec 13.11)
+  git_hash          TEXT,
+  git_committed_at  TEXT,
+  git_dirty         INTEGER,
+  bundle_path       TEXT,                     -- アーカイブ時の git バンドル
   UNIQUE(user_id, slug)
 );
 CREATE UNIQUE INDEX projects_active_port
@@ -949,7 +955,7 @@ CREATE TABLE preview_probes (
   status_code INTEGER,
   title       TEXT
 );</code></pre>
-  <p>移行は <code>db.init()</code> の中で行う。v1 の <code>workspaces</code> 行は <code>slug='default'</code> のプロジェクトとしてコピーし、元のテーブルは <code>workspaces_v1</code> にリネームして残す (ロールバック用)。v2 からの移行では NOT NULL だったコンテナ列を NULL 化するためテーブルを作り直し、<code>default</code> 行だけ名前を残す。どちらも冪等 (該当テーブル/列がなければ何もしない)。<code>PRAGMA user_version</code> を 3 にする。</p>
+  <p>移行は <code>db.init()</code> の中で行う。v1 の <code>workspaces</code> 行は <code>slug='default'</code> のプロジェクトとしてコピーし、元のテーブルは <code>workspaces_v1</code> にリネームして残す (ロールバック用)。v2 からの移行では NOT NULL だったコンテナ列を NULL 化するためテーブルを作り直し、<code>default</code> 行だけ名前を残す。どちらも冪等 (該当テーブル/列がなければ何もしない)。<code>PRAGMA user_version</code> を 3 にする。v3 では <code>git_*</code>・<code>bundle_path</code> 列も <code>ALTER TABLE ADD COLUMN</code> で冪等に追加する。</p>
   <p><code>preview_probes</code> はポータルが60秒ごとに各プレビューポートへ GET を送った結果 (開いているか・ステータスコード・ページタイトル)。ダッシュボードの「公開中 / 待受なし」バッジと「24h稼働」列のスパークライン (1本=1時間・緑=応答あり/赤=応答なし/薄灰=観測なし、1時間のうちに1回でも応答なら緑) はここから計算し、48時間より古い行は削除する。</p>
 
   <h3 id="s13-8"><span class="n">13.8</span>段階導入</h3>
@@ -982,6 +988,15 @@ CREATE TABLE preview_probes (
     <li>復元の手順: アップロードはポータルコンテナの <code>/tmp</code> にスパールし (drvfs の <code>/data</code> は書き込み直後の再読み込みが信用できない)、単一メンバーの tar に包んで <code>put_archive</code> でワークスペースコンテナの <code>/tmp/devhub-import</code> に置く。まず <code>tar tzvf</code> で一覧を検証し、<code>..</code>・絶対パス・ symlink 等の危険エントリーを拒否してから <code>tar xzf</code> で展開する。検証失敗時はプロジェクト行・ディレクトリをロールバックする。</li>
     <li>復元後はポータル側で <code>.devhub.json</code>・<code>AGENTS.md</code> を書き直し (このポータルのポート割当に合わせる)、<code>configure.py</code> を再実行する。</li>
     <li>上限 200 MiB。書き出し・復元ともコンテナの起動中だけ。</li>
+  </ul>
+
+  <h3 id="s13-11"><span class="n">13.11</span>git 状態表示とバンドルアーカイブ</h3>
+  <ul>
+    <li>ダッシュボードのディレクトリ列に 2 行目で git 状態を表示する: ブランチ名・最終コミット (<code>hash (経過)</code>)・未コミット変更があればバッジ「未コミット」。リポジトリなしは「git なし」。収集は稼働中コンテナのプロジェクトに対してのみ、1 プロジェクト 1 exec (<code>symbolic-ref</code> + <code>log -1</code> + <code>status --porcelain | head -1</code>、コンテナ内 <code>timeout 10</code>) で GET / 時に遅延実行し、結果を <code>projects</code> の <code>git_*</code> 列にキャッシュする。停止中・アーカイブ済み・収集失敗 (タイムアウト・リポジトリ破損) はキャッシュ表示にフォールバックし、ダッシュボードを壊さない。</li>
+    <li>アーカイブ時にコンテナが稼働中なら <code>git bundle create --all</code> を実行し、<code>/data/bundles/&lt;project_id&gt;/&lt;slug&gt;-&lt;timestamp&gt;.bundle</code> に保存して <code>bundle_path</code> に記録する。バンドル失敗はアーカイブ自体を失敗させない (警告のみ)。アーカイブ済み行に「バンドル」リンクが出る。</li>
+    <li><code>GET /projects/{id}/bundle</code> でダウンロードできる。どこでも <code>git clone &lt;file&gt;.bundle</code> で全履歴を復元できる。コミットがまだ無いリポジトリはバンドルしない。</li>
+    <li>復元フォームは <code>.bundle</code> も受け取る: マジック (<code># v2 git bundle</code>) を検証し、同じ <code>/tmp/devhub-import</code> 経由でコンテナ内に置き、<code>git clone</code> でプロジェクトディレクトリを作成する (コミット履歴込み)。その後 <code>.devhub.json</code>・<code>AGENTS.md</code> の書き直しと <code>configure.py</code> 再実行は tar.gz 復元と同じ。</li>
+    <li>プロジェクト削除 (<code>delete_project_row</code>) は <code>bundle_path</code> のファイルと <code>/data/bundles/&lt;id&gt;/</code> ディレクトリも削除する。</li>
   </ul>
 </section>
 

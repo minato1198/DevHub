@@ -279,6 +279,8 @@ tr.archived { opacity: .55; }
   font-size: 11.5px;
 }
 td.dir { color: var(--muted); font-size: 12.5px; }
+.gitline { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; margin-top: 3px; }
+.gitline .badge { margin-left: 6px; }
 .port { margin-bottom: 8px; }
 .port:last-child { margin-bottom: 0; }
 .port .badge { margin-left: 6px; }
