@@ -3,7 +3,7 @@
 #   .\scripts\start-platform.ps1              # build and start
 #   .\scripts\start-platform.ps1 -NoBuild     # start existing images
 #
-# The portal listens on PORTAL_PORT (default 8080) using host networking.
+# The portal listens on PORTAL_PORT (default 8090) using host networking.
 # Publishing to the LAN also needs .\scripts\devhub-network.ps1 as Administrator.
 
 [CmdletBinding()]
@@ -26,5 +26,5 @@ $command = "cd '$wslRoot' && docker compose -f compose.platform.yaml up -d $buil
 if ($LASTEXITCODE -ne 0) { throw "docker compose failed." }
 
 Write-Host ""
-Write-Host "Portal: http://localhost:8080 (inside this machine)"
+Write-Host "Portal: http://localhost:8090 (inside this machine)"
 Write-Host "LAN access: run .\scripts\devhub-network.ps1 from an elevated prompt."

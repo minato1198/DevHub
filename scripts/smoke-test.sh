@@ -2,7 +2,7 @@
 # End-to-end smoke test for the DevHub portal (run inside WSL).
 set -euo pipefail
 
-BASE="${BASE:-http://127.0.0.1:8080}"
+BASE="${BASE:-http://127.0.0.1:8090}"
 ENV_FILE="${ENV_FILE:-$(dirname "$0")/../.env}"
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-$(grep -m1 '^DEVHUB_ADMIN_PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '\r')}"

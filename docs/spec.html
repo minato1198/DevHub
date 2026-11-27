@@ -220,7 +220,7 @@ footer .wrap{display:block;padding-bottom:0}
       <rect class="box portal" x="268" y="118" width="196" height="78"/>
       <text class="t" x="280" y="138">devhub-portal</text>
       <text class="s" x="280" y="155">devhub/portal:latest</text>
-      <text class="s" x="280" y="171">network_mode: host :8080</text>
+      <text class="s" x="280" y="171">network_mode: host :8090</text>
       <text class="s" x="280" y="187">/data /templates /docker.sock</text>
 
       <rect class="grp" x="486" y="118" width="238" height="284"/>
@@ -254,7 +254,7 @@ footer .wrap{display:block;padding-bottom:0}
       <text class="s" x="36" y="241">Windows / 他マシン</text>
 
       <path class="ln flow" d="M174 210 L268 160"/>
-      <text class="m" x="176" y="176">HTTP :8080</text>
+      <text class="m" x="176" y="176">HTTP :8090</text>
       <path class="ln" d="M174 236 L500 210"/>
       <text class="s" x="196" y="262">プレビュー :30000 以降</text>
       <path class="ln flow" d="M366 196 L366 240 L486 240"/>
@@ -457,7 +457,7 @@ opencode_password = secrets.token_urlsafe(24)   # 作成時に1回だけ生成�
     </table>
   </div>
   <p><code>offset 0</code> は OpenCode の予約。テンプレートが offset 0 を宣言していなければ、portal が <code>{"name":"OpenCode","container":4096,"offset":0}</code> を自動で挿入する。slot 2 のユーザーは 30010 以降を使う。</p>
-  <p class="note"><span class="k">LAN への出し方</span>WSL を <code>mirrored</code> モードにすると、WSL 内の公開ポートが Windows と同じ LAN IP で聞こえる (<code>scripts/devhub-network.ps1</code> が Hyper-V / 従来ファイアウォール規則を作る)。portal 自身は <code>network_mode: host</code> で 8080 を聞く。</p>
+  <p class="note"><span class="k">LAN への出し方</span>WSL を <code>mirrored</code> モードにすると、WSL 内の公開ポートが Windows と同じ LAN IP で聞こえる (<code>scripts/devhub-network.ps1</code> が Hyper-V / 従来ファイアウォール規則を作る)。portal 自身は <code>network_mode: host</code> で 8090 を聞く。</p>
 </section>
 
 <section id="s5">
@@ -747,7 +747,7 @@ scripts/build-images.sh           # devhub/base → 各テンプレートイメ�
 scripts/devhub-network.ps1        # Hyper-V / 従来ファイアウォール規則 (-Check / -Remove)
 scripts/smoke-test.sh             # 起動→ログイン→CSRF拒否→ワークスペース起動→pair→Cookie→deep link→spoofed Host
 wsl -d devhub -u dev -e bash -lc 'docker compose -f compose.platform.yaml up -d --build'
-curl http://localhost:8080/healthz   # {"status":"ok","templates":3,"running_workspaces":[…]}</code></pre>
+curl http://localhost:8090/healthz   # {"status":"ok","templates":3,"running_workspaces":[…]}</code></pre>
   <p>smoke test はテストユーザー <code>test</code> を作って削除する (home volume も削除)。実行前に <code>DEVHUB_ADMIN_PASSWORD</code> が必要。</p>
   <div class="tw">
     <table>

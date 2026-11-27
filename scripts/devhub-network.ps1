@@ -3,7 +3,7 @@
 # Supported modes (auto-detected from the distro):
 #   mirrored - WSL shares the Windows network interfaces. No portproxy is needed;
 #              only firewall rules. Survives WSL restarts and IP changes.
-#   nat      - WSL has its own IP. Adds netsh portproxy entries 8080 and
+#   nat      - WSL has its own IP. Adds netsh portproxy entries 8090 and
 #              30000-30149. Must be re-run after every WSL restart because the
 #              WSL IP changes.
 #
@@ -21,7 +21,7 @@
 [CmdletBinding()]
 param(
     [string]$Distro = "devhub",
-    [int]$PortalPort = 8080,
+    [int]$PortalPort = 8090,
     [int]$PortStart = 30000,
     [int]$PortEnd = 30149,
     [switch]$Remove,
@@ -92,7 +92,7 @@ if ($Check) {
     Write-Host "portal (wsl ip):    $(Test-LocalUrl "http://${wslIp}:$PortalPort/healthz")"
     Write-Host "proxy entries:"
     $proxy = & netsh interface portproxy show v4tov4
-    if ($proxy -match "8080|300") { $proxy | Where-Object { $_ -match "8080|30\d{3}" } } else { Write-Host "  (none)" }
+    if ($proxy -match "808|809|300") { $proxy | Where-Object { $_ -match "80[89]0|30\d{3}" } } else { Write-Host "  (none)" }
     Write-Host "firewall rules:"
     $rules = Get-NetFirewallRule -DisplayName "DevHub *" -ErrorAction SilentlyContinue
     if ($rules) { $rules | Select-Object DisplayName, Enabled, Direction, Action | Format-Table -AutoSize | Out-String } else { Write-Host "  (none)" }

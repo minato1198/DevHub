@@ -8,7 +8,7 @@ WSL2 上の Docker Engine で、ユーザーごとの開発コンテナを払い
 Windows Server
 └─ WSL2: devhub (Ubuntu 24.04, systemd)
    ├─ dockerd
-   ├─ devhub-portal :8080   ← 認証 / ライフサイクル / 自動ペアリング
+   ├─ devhub-portal :8090   ← 認証 / ライフサイクル / 自動ペアリング
    │    └─ Docker socket を持つ唯一のサービス
    ├─ devhub-ws-alice      :30000 (OpenCode) / 30001 (Vite) / 30002 (API)
    │    ├─ /home/dev ← devhub-home-alice (永続 volume)
@@ -26,7 +26,7 @@ Windows Server
 | --- | --- |
 | ディストロ | `devhub` (Ubuntu 24.04.5 LTS, 100GB, systemd) |
 | Docker | Engine 29.x + compose plugin。ユーザー `dev` は docker グループ所属 |
-| ポータル | FastAPI + SQLite + Docker SDK。ポート `8080` (host network) |
+| ポータル | FastAPI + SQLite + Docker SDK。ポート `8090` (host network) |
 | 認証 | ポータル独自アカウント（scrypt + セッションCookie）。社内LANのみ |
 | モデル | `local/qwen3.8-flash-next-iq3_xxs`（Qwen3.8 Flash Next, 131072 ctx / 32000 out, 推論・画像入力対応） |
 | OpenCode | 各コンテナで `opencode serve --hostname 0.0.0.0 --port 4096 --service` |
@@ -74,7 +74,7 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
 .\scripts\install-keepalive-task.ps1
 ```
 
-ブラウザで `http://<Windowsホスト>:8080` を開き、`.env` の管理者アカウントでログインします。
+ブラウザで `http://<Windowsホスト>:8090` を開き、`.env` の管理者アカウントでログインします。
 ユーザー管理画面からユーザーを作成すると、ワークスペースと10ポートが自動割当されます。
 
 `DEVHUB_ADMIN_PASSWORD` は管理者を新規作成するときだけ使われます。既存の管理者の
@@ -88,7 +88,7 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
 - **mirrored**（推奨、Windows 11 22H2 以降）: WSL が Windows と同じ IP・インターフェースを
   共有するため portproxy は不要です。Windows ホストの LAN IP や `localhost` で直接届きます。
   ファイアウォール規則だけを登録します。WSL 再起動後も再実行は不要です。
-- **nat**（従来）: `netsh interface portproxy` で `8080` と `30000-30149` を WSL IP へ転送します。
+- **nat**（従来）: `netsh interface portproxy` で `8090` と `30000-30149` を WSL IP へ転送します。
   WSL を再起動すると IP が変わるため、そのたびに再実行が必要です。
 
 `%USERPROFILE%\.wslconfig` の設定例:
@@ -107,7 +107,7 @@ mirrored では、WSL 宛の受信は Hyper-V ファイアウォールで制御�
 `.wslconfig` に `firewall=false` を追加すると WSL のファイアウォールを無効化できます
 （社内 LAN 限定の PoC 向け。本番では規則を追加して有効に戻してください）。
 
-モードに関係なく、Windows ファイアウォールの受信規則 `DevHub Portal`（TCP 8080）と
+モードに関係なく、Windows ファイアウォールの受信規則 `DevHub Portal`（TCP 8090）と
 `DevHub Workspaces`（TCP 30000-30149）も登録します。`firewall=false` の場合はこちらのほうが
 効きます。開発サーバーのポートを開けずにポータルだけ公開する場合は `-PortalOnly` を使います。
 

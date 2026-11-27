@@ -38,7 +38,7 @@ def _data_dir() -> Path:
 class Config:
     def __init__(self) -> None:
         self.PUBLIC_HOST = os.environ.get("DEVHUB_PUBLIC_HOST", "").strip()
-        self.PORTAL_PORT = _int("PORTAL_PORT", 8080)
+        self.PORTAL_PORT = _int("PORTAL_PORT", 8090)
         self.DATA_DIR = _data_dir()
         self.DB_PATH = self.DATA_DIR / "portal.db"
         self.SECRET_FILE = self.DATA_DIR / "session-secret"
