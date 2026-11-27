@@ -1,4 +1,5 @@
-# Register (or remove) the logon task that keeps the devhub WSL VM alive.
+# Register (or remove) the task that keeps the devhub WSL VM alive.
+# Triggers: at boot, at logon, and every hour (re-arm if the keeper died).
 #
 #   .\scripts\install-keepalive-task.ps1              # register and start now
 #   .\scripts\install-keepalive-task.ps1 -Remove      # unregister
@@ -53,12 +54,24 @@ start "" /min powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$script" 
 
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument `
     "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$script`" -Distro $Distro"
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+# Logon-only proved fragile: a shutdown kills the keeper (last result
+# 0xC000013A) and the task never re-arms until the next interactive logon.
+# Boot + hourly repetition re-arm it even after a reboot or a killed keeper;
+# IgnoreNew keeps the one live keeper while its sleep 3600 round is running.
+# AtStartup needs "log on as a batch job" rights (registration is denied
+# without them); the hourly repetition re-arms the keeper soon after boot.
+$triggers = @(
+    New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    New-ScheduledTaskTrigger -Once -At (Get-Date) `
+        -RepetitionInterval (New-TimeSpan -Hours 1)
+)
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -MultipleInstances IgnoreNew -StartWhenAvailable
+    -MultipleInstances IgnoreNew -StartWhenAvailable `
+    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+    -ExecutionTimeLimit ([TimeSpan]::Zero)
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
-    -Description "Keeps the $Distro WSL VM and the DevHub portal running." | Out-Null
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
+    -Description "Keeps the $Distro WSL VM and the DevHub portal running (boot, logon, hourly)." | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 $task = Get-ScheduledTask -TaskName $TaskName
-Write-Host "Registered '$TaskName' (state=$($task.State)) for logon as $env:USERNAME."
+Write-Host "Registered '$TaskName' (state=$($task.State)): logon + hourly, as $env:USERNAME."
