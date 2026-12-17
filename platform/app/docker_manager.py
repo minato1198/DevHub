@@ -13,8 +13,10 @@ import json
 import logging
 import re
 import shlex
+import shutil
 import socket
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -565,6 +567,99 @@ class DockerManager:
             )
         except (NotFound, APIError, DockerException) as exc:
             log.warning("could not remove %s: %s", directory, exc)
+
+    # ------------------------------------------- git credentials (plan 09)
+
+    def sync_git_credentials(self, ws, credentials: list[dict]) -> bool:
+        """Push the user's decrypted credentials into a running container.
+
+        The payload is staged as a 0600 file via put_archive; it never appears
+        in argv or environment variables. Returns False on failure (logged
+        without the payload or secret values) so the caller can tell the user.
+        """
+        payload = json.dumps({"credentials": credentials}, ensure_ascii=False).encode("utf-8")
+        try:
+            container = self.client.containers.get(ws["container_name"])
+        except (NotFound, APIError, DockerException):
+            log.warning("git sync skipped: container unavailable for %s", ws["container_name"])
+            return False
+        tmpdir = tempfile.mkdtemp(prefix="devhub-gitsync-")
+        tar_path = Path(tmpdir) / "payload.tar"
+        try:
+            mkdir = container.exec_run(
+                [
+                    "bash", "-lc",
+                    "mkdir -p /tmp/devhub-git-sync && chmod 700 /tmp/devhub-git-sync",
+                ],
+                user="dev",
+                demux=False,
+            )
+            if mkdir.exit_code != 0:
+                log.warning("git sync failed: could not prepare scratch dir")
+                return False
+            with tarfile.open(tar_path, "w") as archive:
+                info = tarfile.TarInfo("payload.json")
+                info.size = len(payload)
+                info.mode = 0o600
+                info.uid = 1000
+                info.gid = 1000
+                info.uname = "dev"
+                info.gname = "dev"
+                archive.addfile(info, io.BytesIO(payload))
+            with open(tar_path, "rb") as handle:
+                self.client.api.put_archive(container.id, "/tmp/devhub-git-sync", handle)
+            result = container.exec_run(
+                ["python3", "/usr/local/lib/devhub/git_sync.py", "/tmp/devhub-git-sync/payload.json"],
+                user="dev",
+                environment={"HOME": "/home/dev"},
+                demux=False,
+            )
+            if result.exit_code != 0:
+                output = (result.output or b"").decode("utf-8", "replace").strip()
+                log.warning(
+                    "git credential sync failed for %s: %s",
+                    ws["container_name"],
+                    output[:200] or f"exit {result.exit_code}",
+                )
+                return False
+            return True
+        except (NotFound, APIError, DockerException, OSError, tarfile.TarError) as exc:
+            log.warning("git credential sync failed for %s: %s", ws["container_name"], exc)
+            return False
+        finally:
+            try:
+                container.exec_run(
+                    ["bash", "-lc", "rm -rf /tmp/devhub-git-sync"], user="dev", demux=False
+                )
+            except (NotFound, APIError, DockerException):
+                pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def move_project_directory(self, ws, project, new_slug: str) -> None:
+        """Move /home/dev/projects/<old slug> to the new slug inside a running container (plan 15)."""
+        old_dir = f"{PROJECTS_DIR}/{project['slug']}"
+        new_dir = f"{PROJECTS_DIR}/{new_slug}"
+        old_q = shlex.quote(old_dir)
+        new_q = shlex.quote(new_dir)
+        script = (
+            f"if [ -e {new_q} ]; then exit 17; fi\n"
+            f"if [ -d {old_q} ]; then mv -- {old_q} {new_q} || exit 18; fi\n"
+            "exit 0"
+        )
+        try:
+            container = self.client.containers.get(ws["container_name"])
+            result = container.exec_run(
+                ["bash", "-lc", script], user="dev", demux=False
+            )
+        except (NotFound, APIError, DockerException) as exc:
+            raise WorkspaceError(f"プロジェクトのディレクトリを移動できませんでした: {exc}") from exc
+        if result.exit_code == 17:
+            raise WorkspaceError(f"移動先のディレクトリが既に存在します: {new_dir}")
+        if result.exit_code == 18:
+            raise WorkspaceError(f"プロジェクトのディレクトリを移動できませんでした: {old_dir}")
+        if result.exit_code != 0:
+            output = (result.output or b"").decode("utf-8", "replace").strip()
+            raise WorkspaceError(f"プロジェクトのディレクトリを移動できませんでした: {output[:200]}")
 
     # ------------------------------------------------------------- git (spec 03)
 

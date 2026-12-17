@@ -228,6 +228,26 @@
                   <button type="submit" class="ghost danger small-btn">削除</button>
                 </form>
               {% endif %}
+              <details class="pop">
+                <summary class="ghost small-btn">編集</summary>
+                <form method="post" action="/projects/{{ card.project.id }}/rename" class="pop-body"
+                      onsubmit="var s=this.elements.slug; return (!s || s.value===s.dataset.current) ? true : confirm('ディレクトリも移動します。よろしいですか?');">
+                  <input type="hidden" name="csrf" value="{{ csrf }}">
+                  <label class="mini-label">表示名
+                    <input type="text" name="name" value="{{ card.project.name }}" maxlength="80" required class="small-input">
+                  </label>
+                  {% if card.project.slug != 'default' and not archived %}
+                  <label class="mini-label">スラッグ
+                    <input type="text" name="slug" value="{{ card.project.slug }}" data-current="{{ card.project.slug }}"
+                           pattern="[a-z0-9][a-z0-9-]{1,30}[a-z0-9]" class="small-input" title="3〜32文字の小文字英数字とハイフン">
+                  </label>
+                  <span class="muted small">変更するとディレクトリも移動。コンテナ起動中のみ。既存の OpenCode セッションは開き直しが必要。</span>
+                  {% elif card.project.slug == 'default' %}
+                  <span class="muted small">スラッグ: <code>default</code> (変更不可)</span>
+                  {% endif %}
+                  <button type="submit" class="primary small-btn">保存</button>
+                </form>
+              </details>
               <a class="button ghost small-btn" href="/projects/{{ card.project.id }}/export">書き出し</a>
               <a class="button ghost small-btn" href="/projects/{{ card.project.id }}/env">環境変数</a>
             </div>

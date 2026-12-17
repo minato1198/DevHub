@@ -94,16 +94,47 @@
       <label class="span-2">Webhook URL (JSON <code>{"text": ...}</code> を POST・空で無効)
         <input type="text" name="notify_webhook_url" value="{{ settings.notify_webhook_url }}" placeholder="https://example.com/hook">
       </label>
+      <label class="span-2">Webhook 署名秘密 (HMAC-SHA256・任意)
+        <input type="password" name="notify_webhook_secret" value="" autocomplete="new-password"
+               placeholder="{{ '設定済み(変更時のみ入力)' if webhook_secret_set else '署名用の共有秘密(空なら署名ヘッダなし)' }}">
+      </label>
+      <label class="checkbox span-2">
+        <input type="checkbox" name="notify_webhook_secret_clear" value="1">
+        保存済みの署名秘密を削除する
+      </label>
       <label>通知するイベント (チェックした分だけ)
         <span class="checks">
           {% set chosen = settings.notify_events.split(',') %}
           <label class="checkbox"><input type="checkbox" name="notify_events" value="idle_stop" {{ 'checked' if 'idle_stop' in chosen else '' }}> アイドル停止</label>
           <label class="checkbox"><input type="checkbox" name="notify_events" value="start_blocked" {{ 'checked' if 'start_blocked' in chosen else '' }}> 起動ブロック</label>
           <label class="checkbox"><input type="checkbox" name="notify_events" value="probe_down" {{ 'checked' if 'probe_down' in chosen else '' }}> プレビュー down 転落</label>
+          <label class="checkbox"><input type="checkbox" name="notify_events" value="disk_low" {{ 'checked' if 'disk_low' in chosen else '' }}> ディスク逼迫</label>
+          <label class="checkbox"><input type="checkbox" name="notify_events" value="backup_failed" {{ 'checked' if 'backup_failed' in chosen else '' }}> バックアップ失敗</label>
+          <label class="checkbox"><input type="checkbox" name="notify_events" value="backup_stale" {{ 'checked' if 'backup_stale' in chosen else '' }}> バックアップ停滞</label>
         </span>
       </label>
     </div>
-    <p class="hint">チェックなしは通知しません。送信は60秒周期のバックグラウンドで、同じイベントの重複送信はしません (送信済みテーブルで管理)。URL は監査ログに記録されません。</p>
+    <p class="hint">チェックなしは通知しません。送信は60秒周期のバックグラウンドで、失敗時は最大5回まで指数バックオフ再試行します。秘密を設定すると <code>X-DevHub-Signature-256</code> に <code>HMAC-SHA256(secret, timestamp + "." + body)</code> が付きます。秘密未設定時は従来どおり署名ヘッダなしで送信します。URL・秘密は画面・監査ログ・アプリログに記録されません。</p>
+    <div class="actions">
+      <button type="submit" form="webhook-test-form" class="ghost small-btn">テスト送信</button>
+      <a class="button ghost small-btn" href="/admin/notifications">配信履歴・再送へ</a>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>監視・アラート</h2>
+    <div class="form-grid">
+      <label>ディスク使用率の警告閾値 (%、0で無効)
+        <input type="number" name="disk_warn_percent" min="0" max="99" value="{{ settings.disk_warn_percent }}">
+      </label>
+      <label>空き容量クリティカル判定 (MiB、0で無効)
+        <input type="number" name="disk_critical_free_mb" min="0" max="1048576" value="{{ settings.disk_critical_free_mb }}">
+      </label>
+      <label>バックアップ停滞とみなす時間 (時間)
+        <input type="number" name="backup_stale_hours" min="1" max="720" value="{{ settings.backup_stale_hours }}">
+      </label>
+    </div>
+    <p class="hint">ディスク使用率はバックアップ先(<code>DEVHUB_BACKUP_DIR</code>、無ければポータルデータ領域)のファイルシステムを計測します。ディスク逼迫・バックアップ停滞は 1 日 1 回監査ログに記録され、通知イベントが有効なら Webhook で通知されます。範囲外の値は保存時に拒否されます。</p>
   </section>
 
   <section class="card">
@@ -118,5 +149,8 @@
     <button type="submit" class="primary">設定を保存</button>
     <a class="button ghost" href="/admin/users">ユーザー管理へ</a>
   </div>
+</form>
+<form id="webhook-test-form" method="post" action="/admin/settings/webhook-test">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
 </form>
 {% endblock %}

@@ -1,6 +1,57 @@
 {% extends "base.html" %}
 {% block title %}リソース{% endblock %}
 {% block content %}
+{% if health %}
+{% set disk = health.disk %}
+{% set backup = health.backup %}
+<section class="card">
+  <h2>稼働サマリ</h2>
+  <div class="form-grid">
+    <div>
+      <strong>ディスク</strong>
+      {% if disk %}
+      <div>{{ '%.1f'|format(disk.used_percent) }}% 使用
+        {% if disk.warn %}<span class="badge warn">警告</span>{% endif %}
+      </div>
+      <div class="muted small">
+        空き {{ (disk.free_bytes / 1073741824)|round(1) }} GiB / 合計 {{ (disk.total_bytes / 1073741824)|round(1) }} GiB
+      </div>
+      {% else %}
+      <div class="badge warn">取得失敗</div>
+      {% endif %}
+    </div>
+    <div>
+      <strong>バックアップ</strong>
+      {% if backup.enabled %}
+        {% if backup.stale %}<span class="badge warn">停滞</span>{% elif backup.last_ok_at %}<span class="badge ok">正常</span>{% else %}<span class="badge warn">未実行</span>{% endif %}
+        <div class="small">最終成功: {{ backup.last_ok_at or 'なし' }}{% if backup.age_hours is not none %} ({{ backup.age_hours }} 時間前){% endif %}</div>
+      {% else %}
+        <span class="badge off">無効</span>
+      {% endif %}
+      <div class="small"><a href="/admin/backups">バックアップ管理へ</a></div>
+    </div>
+    <div>
+      <strong>ワークスペース</strong>
+      <div>起動中 {{ health.running_workspaces if health.running_workspaces is not none else '取得失敗' }} /
+        {{ '無制限' if health.max_running_workspaces == 0 else health.max_running_workspaces }}</div>
+      <div class="small muted">スキーマ v{{ health.schema_version if health.schema_version is not none else '取得失敗' }}</div>
+    </div>
+    <div>
+      <strong>テンプレート</strong>
+      <div>{{ health.templates|length }} 件 / 検証エラー {{ health.template_errors|length }} 件</div>
+      {% if health.template_errors %}
+      <ul class="small">
+        {% for e in health.template_errors %}
+        <li><code>{{ e.id }}</code> ({{ e.source }}): {{ e.errors|join(' / ') }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      <div class="small muted">ポータル稼働時間 {{ health.uptime_seconds }} 秒
+        {% if not health.ok %}<span class="badge warn">異常</span>{% endif %}</div>
+    </div>
+  </div>
+</section>
+{% endif %}
 <section class="card">
   <h2>コンテナ使用量</h2>
   <p class="muted">60 秒ごとに全 managed コンテナ(本体 + sidecar)を計測。48 時間より古いサンプルは削除されます。</p>

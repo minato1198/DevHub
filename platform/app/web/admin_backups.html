@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}バックアップ · DevHub{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>バックアップ・復元</h1>
+    <p class="muted">ポータル DB・秘密鍵・全 managed ワークスペース volume をバックアップします。<code>.env</code> や compose ファイルは含まれません。</p>
+  </div>
+  {% if backup_running %}<span class="badge warn">実行中</span>{% endif %}
+</div>
+
+<section class="card">
+  <h2>サマリ</h2>
+  <div class="form-grid">
+    <div><span class="muted small">状態</span>
+      <div>{% if backup_summary.enabled %}<span class="badge ok">有効</span>{% else %}<span class="badge off">無効</span>{% endif %}
+        <span class="small muted">間隔 {{ backup_summary.interval_hours }} 時間 ・ 保持 {{ backup_summary.keep }} 件</span></div>
+    </div>
+    <div><span class="muted small">最終成功</span>
+      <div>{{ backup_summary.last_ok_at or 'なし' }}
+        {% if backup_summary.last_size is not none %}<span class="small muted">({{ (backup_summary.last_size / 1048576)|round(2) }} MiB)</span>{% endif %}</div>
+    </div>
+  </div>
+  <div class="actions">
+    <form method="post" action="/admin/backups" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="primary">今すぐバックアップ</button>
+    </form>
+  </div>
+  <form method="post" action="/admin/backups/settings" class="form-grid" style="margin-top:12px">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="checkbox">
+      <input type="checkbox" name="backup_enabled" value="true" {{ 'checked' if backup_summary.enabled else '' }}>
+      自動バックアップを有効にする
+    </label>
+    <label>間隔 (時間・1〜168)
+      <input type="number" name="backup_interval_hours" min="1" max="168" value="{{ backup_summary.interval_hours }}" required>
+    </label>
+    <label>保持件数 (1〜60)
+      <input type="number" name="backup_keep" min="1" max="60" value="{{ backup_summary.keep }}" required>
+    </label>
+    <div><button type="submit" class="ghost">バックアップ設定を保存</button></div>
+  </form>
+  <p class="hint">60 秒ごとに設定を確認し、有効なら最終試行から指定間隔で自動作成します(初回は起動後 1 分以内、失敗後は 60 分後に再試行)。保持件数を超えた古い成功バックアップは自動削除されます。</p>
+</section>
+
+<section class="card">
+  <h2>バックアップ一覧</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>stamp</th><th>状態</th><th>種別</th><th>開始・終了</th><th>サイズ</th><th>内容</th><th>操作</th></tr>
+      </thead>
+      <tbody>
+        {% for v in backup_views %}
+        <tr>
+          <td class="mono">{{ v.stamp }}</td>
+          <td>
+            <span class="badge {{ 'ok' if v.status == 'ok' else ('warn' if v.status == 'running' else 'off') }}">{{ v.status }}</span>
+            {% if v.error %}<div class="small muted">{{ v.error }}</div>{% endif %}
+          </td>
+          <td>{{ v.trigger }}</td>
+          <td class="small muted">{{ v.started_at }}<br>{{ v.finished_at or '—' }}</td>
+          <td class="small">{% if v.size_bytes is not none %}{{ (v.size_bytes / 1048576)|round(2) }} MiB{% else %}—{% endif %}</td>
+          <td class="small">
+            {% if v.manifest_error %}<div class="muted">{{ v.manifest_error }}</div>{% endif %}
+            {% if not v.directory_exists %}<div class="muted">ディレクトリなし</div>{% endif %}
+            {% for item in v["items"] %}
+            <div>
+              {% if item.exists %}
+              <a href="/admin/backups/{{ v.stamp }}/file/{{ item.path }}">{{ item.path }}</a>
+              {% else %}
+              <span class="muted">{{ item.path }} <span class="badge warn">missing</span></span>
+              {% endif %}
+              <span class="muted">({{ item.size }} B)</span>
+            </div>
+            {% endfor %}
+            {% if v.volumes %}
+            <details>
+              <summary class="small">volume 復元</summary>
+              <form method="post" action="/admin/backups/{{ v.stamp }}/restore/volume" class="stack"
+                    onsubmit="return confirm('選択した volume の中身をバックアップ時点に戻します。よろしいですか?');">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <select name="volume" class="small-select">
+                  {% for vol in v.volumes %}
+                  <option value="{{ vol.volume }}">{{ vol.name or vol.volume }}</option>
+                  {% endfor %}
+                </select>
+                <label class="checkbox small"><input type="checkbox" name="confirm" value="1" required> 対象ユーザーのワークスペースが停止中であることを確認しました</label>
+                <button type="submit" class="ghost small-btn danger">volume を復元</button>
+              </form>
+            </details>
+            {% endif %}
+          </td>
+          <td class="actions-cell">
+            {% if v.status == 'ok' and v.manifest %}
+            <details class="pop">
+              <summary class="small-btn ghost danger">ポータル DB を復元</summary>
+              <form method="post" action="/admin/backups/{{ v.stamp }}/restore/portal-db" class="pop-body"
+                    onsubmit="return confirm('ポータル DB と secrets-key をバックアップ時点に戻します。復元前に自動バックアップを1件作成します。続けますか?');">
+                <input type="hidden" name="csrf" value="{{ csrf }}">
+                <label class="mini-label">確認のため stamp を入力
+                  <input type="text" name="confirm_stamp" placeholder="{{ v.stamp }}" required autocomplete="off">
+                </label>
+                <button type="submit" class="primary small-btn danger">復元する</button>
+              </form>
+            </details>
+            {% endif %}
+            <form method="post" action="/admin/backups/{{ v.stamp }}/delete" class="inline"
+                  onsubmit="return confirm('バックアップ {{ v.stamp }} を削除しますか?');">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="ghost small-btn danger">削除</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="muted">まだバックアップがありません。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">復元・ダウンロードの前に manifest の sha256 とパスを検証します。volume の復元は対象ワークスペースが停止中のときのみ可能です。ポータル DB のライブ復元は他のリクエストと競合し得るため、メンテナンス時間帯に実行してください。</p>
+</section>
+{% endblock %}

@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}Git 認証 · DevHub{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Git 認証</h1>
+    <p class="muted">自分の PAT またはパスフレーズなし SSH 秘密鍵をホスト別に登録します。秘密は暗号化して保存され、画面には再表示されません。アカウント: <a href="/account">アカウント</a> ・ <a href="/account/git">Git 認証</a></p>
+  </div>
+  <span class="badge off">{{ credential_count }} / {{ max_credentials }} 件</span>
+</div>
+
+{% if form_error %}
+<div class="flash err">{{ form_error }}</div>
+{% endif %}
+
+<section class="card">
+  <h2>{{ '認証情報を編集' if editing and editing.id else '認証情報を追加' }}</h2>
+  <p class="hint">SSH は公開鍵を GitHub / GitLab に登録してから使ってください。GitHub のホストに PAT を登録すると <code>gh pr create</code> も使えます。登録先ホストを commit 対象にしないでください。</p>
+  <form method="post" action="/account/git" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="credential_id" value="{{ editing.id if editing and editing.id else '' }}">
+    <div class="form-grid">
+      <label>ホスト名 (例: github.com。scheme・パス・ポートは不要)
+        <input type="text" name="host" value="{{ editing.host if editing else '' }}" placeholder="github.com" required autocomplete="off">
+      </label>
+      <label>種類
+        <select name="kind" id="git-kind">
+          <option value="pat" {{ 'selected' if not editing or editing.kind == 'pat' else '' }}>Personal Access Token (HTTPS)</option>
+          <option value="ssh" {{ 'selected' if editing and editing.kind == 'ssh' else '' }}>SSH 秘密鍵</option>
+        </select>
+      </label>
+      <label>ラベル (任意・メモ)
+        <input type="text" name="label" value="{{ editing.label if editing else '' }}" maxlength="80" autocomplete="off">
+      </label>
+      <label id="git-username-row">HTTPS ユーザー名 (空なら x-access-token / GitLab は oauth2 等)
+        <input type="text" name="username" value="{{ editing.username if editing else '' }}" maxlength="128" autocomplete="off" placeholder="{{ default_pat_username }}">
+      </label>
+    </div>
+    <label id="git-secret-pat">PAT (空欄のまま更新すると既存の秘密を維持)
+      <input type="password" name="secret" autocomplete="off" value="" placeholder="{{ '既存の PAT を維持' if editing and editing.id and editing.kind == 'pat' else 'ghp_... / glpat-...' }}">
+    </label>
+    <label id="git-secret-ssh" style="display:none">SSH 秘密鍵 (OpenSSH 形式・パスフレーズなし。空欄のまま更新すると既存の鍵を維持)
+      <textarea name="secret" rows="5" autocomplete="off" placeholder="{{ '既存の秘密鍵を維持' if editing and editing.id and editing.kind == 'ssh' else '-----BEGIN OPENSSH PRIVATE KEY-----' }}"></textarea>
+    </label>
+    {% if editing and editing.id and editing.kind == 'ssh' and editing.public_key %}
+    <div class="small muted">登録済み公開鍵: <code class="mono" style="white-space:normal">{{ editing.public_key }}</code>
+      {% if editing.fingerprint %}<br>フィンガープリント: <code>{{ editing.fingerprint }}</code>{% endif %}
+    </div>
+    {% endif %}
+    <div class="actions">
+      <button type="submit" class="primary">保存</button>
+      {% if editing and editing.id %}
+      <a class="ghost small-btn" href="/account/git">編集をやめる</a>
+      {% endif %}
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>登録済みの認証情報</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>ホスト</th><th>種類</th><th>ユーザー / 公開鍵</th><th>ラベル</th><th>更新</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for c in credentials %}
+        <tr>
+          <td><code>{{ c.host }}</code></td>
+          <td>{{ 'PAT' if c.kind == 'pat' else 'SSH' }}</td>
+          <td class="small">
+            {% if c.kind == 'pat' %}
+              <code>{{ c.username }}</code>
+            {% else %}
+              {% if c.public_key %}
+              <code class="mono" style="white-space:normal">{{ c.public_key }}</code>
+              {% if c.fingerprint %}<div class="muted">{{ c.fingerprint }}</div>{% endif %}
+              {% else %}<span class="muted">—</span>{% endif %}
+            {% endif %}
+          </td>
+          <td>{{ c.label }}</td>
+          <td class="small muted">{{ c.updated_at }}</td>
+          <td class="actions-cell">
+            <a class="ghost small-btn" href="/account/git?edit={{ c.id }}">編集</a>
+            <form method="post" action="/account/git/{{ c.id }}/delete" class="inline"
+                  onsubmit="return confirm('{{ c.host }} ({{ c.kind }}) の認証情報を削除しますか?');">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="ghost small-btn danger">削除</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">まだ登録されていません。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">保存・削除はワークスペース起動中なら即座に反映されます。停止中の場合は次回起動時に反映されます。</p>
+</section>
+
+<script>
+(function () {
+  var kind = document.getElementById('git-kind');
+  if (!kind) return;
+  var patLabel = document.getElementById('git-secret-pat');
+  var sshLabel = document.getElementById('git-secret-ssh');
+  var userRow = document.getElementById('git-username-row');
+  function sync() {
+    var ssh = kind.value === 'ssh';
+    patLabel.style.display = ssh ? 'none' : '';
+    sshLabel.style.display = ssh ? '' : 'none';
+    userRow.style.display = ssh ? 'none' : '';
+    patLabel.querySelector('input').disabled = ssh;
+    sshLabel.querySelector('textarea').disabled = !ssh;
+  }
+  kind.addEventListener('change', sync);
+  sync();
+})();
+</script>
+{% endblock %}

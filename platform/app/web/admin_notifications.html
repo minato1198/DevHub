@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}通知 · DevHub{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>通知の配信履歴</h1>
+    <p class="muted">Webhook 通知は失敗時に最大 5 回まで指数バックオフ (60秒 → 5分 → 15分 → 60分) で再試行し、5 回失敗で <code>dead</code> になります。成功した通知は再送されません。</p>
+  </div>
+  <a class="button ghost small-btn" href="/admin/settings">Webhook 設定へ</a>
+</div>
+
+<section class="card">
+  <h2>履歴 (最大 100 件)</h2>
+  <div class="actions">
+    <a class="ghost small-btn" href="/admin/notifications">すべて</a>
+    <a class="ghost small-btn" href="/admin/notifications?status=pending">pending</a>
+    <a class="ghost small-btn" href="/admin/notifications?status=sent">sent</a>
+    <a class="ghost small-btn" href="/admin/notifications?status=dead">dead</a>
+    {% if status_filter %}<span class="tag">フィルタ: {{ status_filter }}</span>{% endif %}
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>event</th><th>dedupe_key</th><th>状態</th><th>試行</th><th>最終エラー</th><th>作成</th><th>最終試行</th><th>次回</th><th>送信</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for d in deliveries %}
+        <tr>
+          <td><code>{{ d.event }}</code></td>
+          <td class="mono small">{{ d.dedupe_key }}</td>
+          <td><span class="badge {{ 'ok' if d.status == 'sent' else ('warn' if d.status == 'pending' else 'off') }}">{{ d.status }}</span></td>
+          <td>{{ d.attempts }}</td>
+          <td class="small">{{ d.last_error or '—' }}</td>
+          <td class="small muted">{{ d.created_at }}</td>
+          <td class="small muted">{{ d.last_attempt_at or '—' }}</td>
+          <td class="small muted">{{ d.next_attempt_at or '—' }}</td>
+          <td class="small muted">{{ d.sent_at or '—' }}</td>
+          <td class="actions-cell">
+            {% if d.status in ('pending', 'dead') %}
+            <form method="post" action="/admin/notifications/retry" class="inline">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="key" value="{{ d.dedupe_key }}">
+              <button type="submit" class="ghost small-btn">再送</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="10" class="muted">配信履歴はまだありません。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">再送は次の 60 秒パスで送信されます(即時実行はしません)。URL や署名秘密を変更した場合も、バックオフ中の通知は次回試行時に新しい設定で送られます。即時再送したい場合は上の「再送」ボタンを使ってください。</p>
+</section>
+{% endblock %}

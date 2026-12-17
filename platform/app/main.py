@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import ipaddress
@@ -13,20 +14,22 @@ import secrets
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
-import urllib.request
+import urllib.parse
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from docker.errors import DockerException, NotFound
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import auth, db
+from . import auth, backups, db, git_auth, health, notifier
+from . import secrets as secret_store
 from .config import settings as cfg
 from .docker_manager import (
     IMPORT_MAX_BYTES,
@@ -54,6 +57,26 @@ def _static_version() -> str:
 # ------------------------------------------------------------------ app lifespan
 
 
+def reload_templates(app: FastAPI) -> dict[str, dict]:
+    """Reload templates from disk + DB, keeping invalid entries as errors (plan 12)."""
+    errors: list[dict] = []
+    templates_map = load_templates(cfg.TEMPLATES_DIR, errors=errors)
+    app.state.templates_map = templates_map
+    app.state.template_errors = errors
+    manager_obj = getattr(app.state, "manager", None)
+    if manager_obj is not None and hasattr(manager_obj, "templates"):
+        manager_obj.templates = templates_map
+    for entry in errors:
+        summary = "; ".join(entry.get("errors", []))
+        log.warning(
+            "template %s (%s) skipped: %s",
+            entry.get("id", "?"),
+            entry.get("source", "?"),
+            summary[:300],
+        )
+    return templates_map
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
@@ -64,15 +87,23 @@ async def lifespan(app: FastAPI):
             cfg.ADMIN_USERNAME,
             generated,
         )
-    app.state.templates_map = load_templates(cfg.TEMPLATES_DIR)
+    reload_templates(app)
     app.state.manager = DockerManager(cfg, app.state.templates_map)
     app.state.static_version = _static_version()
+    app.state.started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    app.state.backup_lock = threading.Lock()
+    try:
+        backups.ensure_backup_dir()
+    except Exception as exc:
+        log.warning("backup directory unavailable; backups disabled: %s", str(exc)[:200])
     log.info("loaded %d templates from %s", len(app.state.templates_map), cfg.TEMPLATES_DIR)
     task = asyncio.create_task(_idle_loop(app))
+    backup_task = asyncio.create_task(_backup_loop(app))
     try:
         yield
     finally:
         task.cancel()
+        backup_task.cancel()
 
 
 app = FastAPI(title="DevHub Portal", lifespan=lifespan)
@@ -85,13 +116,36 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 
 def current_user(request: Request):
     user_id = request.session.get("uid")
-    return db.get_user(int(user_id)) if user_id else None
+    if not user_id:
+        return None
+    try:
+        user = db.get_user(int(user_id))
+    except (TypeError, ValueError):
+        return None
+    if not user:
+        return None
+    stored = request.session.get("sv")
+    if stored is None:
+        return None
+    try:
+        if int(stored) != int(user["session_version"] or 0):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return user
+
+
+def session_expired(request: Request) -> bool:
+    return bool(request.session.get("uid")) and current_user(request) is None
 
 
 def require_user(request: Request):
+    if not request.session.get("uid"):
+        raise HTTPException(status_code=303, headers={"Location": "/login"})
     user = current_user(request)
     if not user:
-        raise HTTPException(status_code=303, headers={"Location": "/login"})
+        request.session.clear()
+        raise HTTPException(status_code=303, headers={"Location": "/login?expired=1"})
     return user
 
 
@@ -348,7 +402,10 @@ def _login_failed(key: str) -> None:
 def login_page(request: Request):
     if current_user(request):
         return RedirectResponse("/", status_code=303)
-    return render(request, "login.html", error="")
+    error = ""
+    if request.query_params.get("expired") == "1":
+        error = "セッションの有効期限が切れました。再度ログインしてください。"
+    return render(request, "login.html", error=error)
 
 
 @app.post("/login", response_class=HTMLResponse)
@@ -367,6 +424,7 @@ def login(request: Request, username: str = Form(""), password: str = Form(""), 
     _login_attempts.pop(key, None)
     request.session.clear()
     request.session["uid"] = user["id"]
+    request.session["sv"] = int(user["session_version"] or 0)
     request.session["csrf"] = secrets.token_urlsafe(24)
     db.audit(user["username"], "login")
     return RedirectResponse("/", status_code=303)
@@ -377,6 +435,304 @@ def logout(request: Request, csrf: str = Form("")):
     check_csrf(request, csrf)
     request.session.clear()
     return RedirectResponse("/login", status_code=303)
+
+
+# -------------------------------------------------------------------- account
+
+
+@app.get("/account", response_class=HTMLResponse)
+def account_page(request: Request):
+    user = require_user(request)
+    return render(request, "account.html", account_user=user)
+
+
+def _account_error(request: Request, title: str, detail: str):
+    return render(request, "error.html", title=title, detail=detail, back="/account")
+
+
+@app.post("/account/profile")
+def account_update_profile(
+    request: Request,
+    display_name: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    value = display_name.strip()
+    if not 1 <= len(value) <= 60:
+        return _account_error(
+            request, "表示名を変更できません", "表示名は 1〜60 文字で入力してください。"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return _account_error(
+            request, "表示名を変更できません", "表示名に制御文字は使えません。"
+        )
+    db.update_display_name(int(user["id"]), value)
+    db.audit(user["username"], "update_profile", value)
+    msg = urllib.parse.quote("表示名を更新しました")
+    return RedirectResponse(f"/account?msg={msg}", status_code=303)
+
+
+@app.post("/account/password")
+def account_change_password(
+    request: Request,
+    current_password: str = Form(""),
+    new_password: str = Form(""),
+    confirm_password: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    if not auth.verify_password(current_password, user["password_hash"]):
+        db.audit(user["username"], "change_password_failed", user["username"])
+        return _account_error(
+            request, "パスワードを変更できません", "現在のパスワードが正しくありません。"
+        )
+    if not auth.valid_password(new_password):
+        return _account_error(
+            request, "パスワードを変更できません", "新しいパスワードは10〜200文字で入力してください。"
+        )
+    if new_password == current_password:
+        return _account_error(
+            request, "パスワードを変更できません", "現在のパスワードと異なるパスワードを設定してください。"
+        )
+    if new_password != confirm_password:
+        return _account_error(
+            request, "パスワードを変更できません", "確認欄のパスワードが一致しません。"
+        )
+    new_version = db.update_password(int(user["id"]), new_password)
+    refreshed = db.get_user(int(user["id"]))
+    request.session.clear()
+    request.session["uid"] = int(user["id"])
+    request.session["sv"] = int(
+        refreshed["session_version"] if refreshed is not None else (new_version or 0)
+    )
+    request.session["csrf"] = secrets.token_urlsafe(24)
+    db.audit(user["username"], "change_password", user["username"])
+    msg = urllib.parse.quote("パスワードを変更しました。他のセッションはログアウトされました")
+    return RedirectResponse(f"/account?msg={msg}", status_code=303)
+
+
+# ---------------------------------------------------------------- git auth
+
+
+def sync_user_git_credentials(app: FastAPI, user_id: int, *, configure: bool = True) -> bool:
+    """Push one user's decrypted Git credentials into their running container."""
+    workspace = db.get_default_project(user_id)
+    if not workspace:
+        return True
+    docker_manager = app.state.manager
+    try:
+        status = docker_manager.status(workspace)
+    except Exception:
+        return False
+    if status != "running":
+        return False
+    try:
+        rows = db.list_git_credentials_for_sync(user_id)
+        payload = git_auth.build_sync_payload(rows, secret_store.decrypt)
+    except Exception:
+        log.warning("git credential payload build failed for user %s", user_id)
+        return False
+    ok = False
+    try:
+        result = docker_manager.sync_git_credentials(workspace, payload)
+        ok = True if result is None else bool(result)
+    except Exception:
+        log.warning("git credential sync failed for user %s", user_id)
+        ok = False
+    if configure:
+        try:
+            docker_manager.run_configure(workspace)
+        except Exception:
+            log.warning("configure after git sync failed for user %s", user_id)
+    return ok
+
+
+def _git_credential_rows(user_id: int) -> list[dict]:
+    rows = []
+    for row in db.list_git_credentials(user_id):
+        item = dict(row)
+        item["fingerprint"] = (
+            git_auth.ssh_fingerprint(item.get("public_key", ""))
+            if item.get("kind") == "ssh"
+            else ""
+        )
+        rows.append(item)
+    return rows
+
+
+def _render_git_page(request: Request, user, editing=None, form_error: str = ""):
+    return render(
+        request,
+        "account_git.html",
+        credentials=_git_credential_rows(int(user["id"])),
+        editing=editing,
+        form_error=form_error,
+        credential_count=db.git_credential_count(int(user["id"])),
+        max_credentials=git_auth.MAX_CREDENTIALS_PER_USER,
+        default_pat_username=git_auth.DEFAULT_PAT_USERNAME,
+    )
+
+
+@app.get("/account/git", response_class=HTMLResponse)
+def account_git_page(request: Request, edit: str = ""):
+    user = require_user(request)
+    editing = None
+    if edit:
+        try:
+            credential_id = int(edit)
+        except ValueError:
+            raise HTTPException(status_code=404)
+        row = db.get_git_credential(int(user["id"]), credential_id)
+        if row is None:
+            raise HTTPException(status_code=404)
+        editing = dict(row)
+        editing["fingerprint"] = (
+            git_auth.ssh_fingerprint(editing.get("public_key", ""))
+            if editing.get("kind") == "ssh"
+            else ""
+        )
+    return _render_git_page(request, user, editing=editing)
+
+
+@app.post("/account/git")
+def account_git_save(
+    request: Request,
+    credential_id: str = Form(""),
+    host: str = Form(""),
+    kind: str = Form(""),
+    username: str = Form(""),
+    label: str = Form(""),
+    secret: str = Form(""),
+    action: str = Form("save"),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    uid = int(user["id"])
+    existing = None
+    edit_id: int | None = None
+    if credential_id.strip():
+        try:
+            edit_id = int(credential_id.strip())
+        except ValueError:
+            raise HTTPException(status_code=404)
+        existing = db.get_git_credential_secret(uid, edit_id)
+        if existing is None:
+            raise HTTPException(status_code=404)
+
+    editing_form = {
+        "id": edit_id,
+        "host": host,
+        "kind": kind,
+        "username": username,
+        "label": label,
+        "public_key": (existing["public_key"] if existing else ""),
+    }
+    try:
+        kind_value = (kind or "").strip()
+        normalized_host = git_auth.normalize_host(host)
+        if kind_value not in {"pat", "ssh"}:
+            raise git_auth.ValidationError("種類は PAT または SSH のどちらかです")
+        label_value = git_auth.validate_label(label)
+        same_target = bool(
+            existing
+            and existing["host"] == normalized_host
+            and existing["kind"] == kind_value
+        )
+        secret_value = secret or ""
+        if existing is not None and same_target and not secret_value.strip():
+            # Keep the stored secret (and SSH public key) when the field is left blank.
+            if kind_value == "pat":
+                normalized_username = git_auth.normalize_username(username)
+                public_key = ""
+            else:
+                normalized_username = ""
+                public_key = existing["public_key"] or ""
+            secret_enc = existing["secret_enc"]
+        else:
+            validated = git_auth.validate_credential_inputs(
+                normalized_host, kind_value, username, label, secret_value
+            )
+            normalized_host = validated["host"]
+            normalized_username = validated["username"]
+            label_value = validated["label"]
+            secret_enc = secret_store.encrypt(validated["secret"])
+            public_key = validated["public_key"]
+
+        # Enforce the per-user cap when this would add a new (host, kind) row.
+        existing_rows = db.list_git_credentials(uid)
+        target_exists = any(
+            row["host"] == normalized_host and row["kind"] == kind_value
+            for row in existing_rows
+        )
+        if not target_exists and len(existing_rows) >= git_auth.MAX_CREDENTIALS_PER_USER:
+            return _render_git_page(
+                request,
+                user,
+                editing=editing_form,
+                form_error=f"Git 認証情報は 1 ユーザー {git_auth.MAX_CREDENTIALS_PER_USER} 件までです。不要な項目を削除してください。",
+            )
+        db.upsert_git_credential(
+            uid,
+            normalized_host,
+            kind_value,
+            normalized_username,
+            label_value,
+            secret_enc,
+            public_key,
+        )
+    except git_auth.ValidationError as exc:
+        return _render_git_page(request, user, editing=editing_form, form_error=str(exc))
+    except Exception:
+        log.warning("saving git credential failed for user %s", uid)
+        return _render_git_page(
+            request,
+            user,
+            editing=editing_form,
+            form_error="認証情報を暗号化して保存できませんでした。管理者に連絡してください。",
+        )
+
+    action_label = "update" if edit_id else "create"
+    db.audit(
+        user["username"],
+        "git_credential_save",
+        f"{normalized_host} kind={kind_value} action={action_label}",
+    )
+    synced = sync_user_git_credentials(request.app, uid)
+    if synced:
+        msg_text = "Git 認証情報を保存しました"
+    else:
+        msg_text = "Git 認証情報を保存しました。ワークスペースが停止中または同期に失敗したため、次回起動時に再同期されます"
+    return RedirectResponse(
+        f"/account/git?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.post("/account/git/{credential_id}/delete")
+def account_git_delete(request: Request, credential_id: int, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    uid = int(user["id"])
+    row = db.get_git_credential(uid, credential_id)
+    if row is None:
+        raise HTTPException(status_code=404)
+    db.delete_git_credential(uid, credential_id)
+    db.audit(
+        user["username"],
+        "git_credential_delete",
+        f"{row['host']} kind={row['kind']}",
+    )
+    synced = sync_user_git_credentials(request.app, uid)
+    msg_text = (
+        "Git 認証情報を削除しました"
+        if synced
+        else "Git 認証情報を削除しました。ワークスペースが停止中または同期に失敗したため、次回起動時に反映されます"
+    )
+    return RedirectResponse(
+        f"/account/git?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
 
 
 # -------------------------------------------------------------------- dashboard
@@ -487,6 +843,7 @@ def provision_projects(request: Request, workspace) -> None:
     try:
         for project in db.list_projects(int(workspace["user_id"])):
             docker_manager.provision_project(workspace, project)
+        sync_user_git_credentials(request.app, int(workspace["user_id"]), configure=False)
         docker_manager.run_configure(workspace)
     except Exception as exc:  # logged only: the container itself is up
         log.warning("project provisioning failed for %s: %s", workspace["container_name"], exc)
@@ -524,6 +881,7 @@ def workspace_restart(request: Request, csrf: str = Form("")):
     except Exception as exc:
         log.exception("restart failed")
         return render(request, "error.html", title="再起動に失敗しました", detail=str(exc)[:800], back="/")
+    provision_projects(request, workspace)
     db.set_project_status(workspace["id"], "running")
     db.touch_project(workspace["id"])
     manager(request).reset_idle(workspace)
@@ -662,6 +1020,146 @@ def project_create(
         provision_projects(request, workspace)
     db.audit(user["username"], "create_project", slug)
     return RedirectResponse(f"/?msg=プロジェクト {slug} を作成しました", status_code=303)
+
+
+@app.post("/projects/{project_id}/rename")
+def project_rename(
+    request: Request,
+    project_id: int,
+    name: str = Form(""),
+    slug: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    project = owned_project(request, user, project_id)
+    old_slug = project["slug"]
+    new_name = name.strip()
+    if not 1 <= len(new_name) <= 80:
+        return render(
+            request,
+            "error.html",
+            title="プロジェクト名を変更できません",
+            detail="表示名は 1〜80 文字で入力してください。",
+            back="/",
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in new_name):
+        return render(
+            request,
+            "error.html",
+            title="プロジェクト名を変更できません",
+            detail="表示名に制御文字は使えません。",
+            back="/",
+        )
+    new_slug = slug.strip().lower() or old_slug
+    if old_slug == "default":
+        if new_slug != "default":
+            return render(
+                request,
+                "error.html",
+                title="スラッグを変更できません",
+                detail="default のスラッグは変更できません。",
+                back="/",
+            )
+    elif new_slug == "default":
+        return render(
+            request,
+            "error.html",
+            title="スラッグを変更できません",
+            detail="default は予約済みのスラッグです。",
+            back="/",
+        )
+    elif not db.valid_slug(new_slug):
+        return render(
+            request,
+            "error.html",
+            title="スラッグを変更できません",
+            detail="スラッグは3〜32文字の小文字英数字とハイフン(先頭と末尾は英数字)で入力してください。",
+            back="/",
+        )
+
+    slug_changing = new_slug != old_slug
+    workspace = db.get_default_project(int(project["user_id"]))
+    docker_manager = manager(request)
+    if slug_changing:
+        if project["archived_at"] is not None:
+            return render(
+                request,
+                "error.html",
+                title="スラッグを変更できません",
+                detail="アーカイブ済みプロジェクトのスラッグは変更できません。先に復元してください。",
+                back="/",
+            )
+        if db.slug_in_use(int(project["user_id"]), new_slug, exclude_project_id=int(project["id"])):
+            return render(
+                request,
+                "error.html",
+                title="スラッグを変更できません",
+                detail=f"スラッグ {new_slug} は既に使われています。",
+                back="/",
+            )
+        if not workspace or docker_manager.status(workspace) != "running":
+            return render(
+                request,
+                "error.html",
+                title="スラッグを変更できません",
+                detail="スラッグの変更はコンテナ起動中のみ可能です。プロジェクトを起動中に変更してください。",
+                back="/",
+            )
+
+    moved = False
+    if slug_changing:
+        try:
+            docker_manager.move_project_directory(workspace, project, new_slug)
+            moved = True
+        except WorkspaceError as exc:
+            return render(
+                request,
+                "error.html",
+                title="スラッグを変更できません",
+                detail=str(exc)[:500],
+                back="/",
+            )
+    try:
+        db.rename_project(int(project["id"]), new_name, new_slug)
+    except sqlite3.IntegrityError:
+        if moved:
+            try:
+                docker_manager.move_project_directory(workspace, {"slug": new_slug}, old_slug)
+            except Exception as comp_exc:
+                log.warning("rename compensation failed for %s: %s", old_slug, comp_exc)
+        return render(
+            request,
+            "error.html",
+            title="スラッグを変更できません",
+            detail=f"スラッグ {new_slug} は既に使われています。",
+            back="/",
+        )
+    except Exception as exc:
+        if moved:
+            try:
+                docker_manager.move_project_directory(workspace, {"slug": new_slug}, old_slug)
+            except Exception as comp_exc:
+                log.warning("rename compensation failed for %s: %s", old_slug, comp_exc)
+        return render(
+            request,
+            "error.html",
+            title="プロジェクトを更新できません",
+            detail=str(exc)[:500],
+            back="/",
+        )
+
+    if workspace and docker_manager.status(workspace) == "running":
+        provision_projects(request, workspace)
+    db.audit(
+        user["username"],
+        "rename_project",
+        f"{project['id']} {old_slug}->{new_slug} name={new_name}",
+    )
+    msg = urllib.parse.quote(
+        "プロジェクトを更新しました。スラッグを変更した場合、既存の OpenCode セッションは新しいパスで開き直してください"
+    )
+    return RedirectResponse(f"/?msg={msg}", status_code=303)
 
 
 @app.post("/projects/{project_id}/idle")
@@ -1110,11 +1608,23 @@ def admin_reset_password(
     csrf: str = Form(""),
 ):
     check_csrf(request, csrf)
-    require_admin(request)
+    admin = require_admin(request)
+    target = db.get_user(user_id)
+    if target is None:
+        raise HTTPException(status_code=404)
     if not auth.valid_password(password):
         return render(request, "error.html", title="パスワードが短すぎます", detail="10文字以上。", back="/admin/users")
     db.update_password(user_id, password)
-    return RedirectResponse("/admin/users?msg=パスワードを更新しました", status_code=303)
+    db.audit(
+        admin["username"],
+        "reset_password",
+        f"target={target['username']} by={admin['username']}",
+    )
+    if int(user_id) == int(admin["id"]):
+        request.session.clear()
+        return RedirectResponse("/login?expired=1", status_code=303)
+    msg = urllib.parse.quote("パスワードを更新しました。対象ユーザーは再ログインが必要です")
+    return RedirectResponse(f"/admin/users?msg={msg}", status_code=303)
 
 
 @app.post("/admin/users/{user_id}/template")
@@ -1206,6 +1716,7 @@ def admin_start(request: Request, user_id: int, csrf: str = Form("")):
     except Exception as exc:
         log.exception("admin start failed")
         return render(request, "error.html", title="起動に失敗しました", detail=str(exc)[:800], back="/admin/users")
+    provision_projects(request, workspace)
     db.set_project_status(workspace["id"], "running")
     db.touch_project(workspace["id"])
     db.audit(admin["username"], "admin_workspace_start", str(user_id))
@@ -1280,7 +1791,15 @@ def admin_audit(
 @app.get("/admin/settings", response_class=HTMLResponse)
 def admin_settings(request: Request):
     require_admin(request)
-    return render(request, "admin_settings.html")
+    settings = dict(db.get_settings())
+    secret_set = bool(settings.get("notify_webhook_secret"))
+    settings["notify_webhook_secret"] = ""
+    return render(
+        request,
+        "admin_settings.html",
+        settings=settings,
+        webhook_secret_set=secret_set,
+    )
 
 
 def _template_rows(request: Request) -> list[dict]:
@@ -1297,6 +1816,9 @@ def _template_rows(request: Request) -> list[dict]:
                 "image": template.get("image", ""),
                 "ports": template.get("ports", []),
                 "sidecars": template.get("sidecars", []),
+                "env": template.get("env", {}),
+                "env_count": len(template.get("env") or {}),
+                "sidecar_count": len(template.get("sidecars") or []),
                 "span": preview_span(template),
                 "usage": db.template_usage(template_id),
                 "in_db": template_id in db_specs,
@@ -1324,15 +1846,20 @@ def admin_templates(request: Request, editing: str = ""):
             "ports": [{"name": "OpenCode", "container": 4096, "offset": 0},
                       {"name": "Web", "container": 5173, "offset": 1}],
             "sidecars": [],
+            "env": {},
         }
     elif editing:
         template = request.app.state.templates_map.get(editing)
+    env_text = json.dumps(
+        (template or {}).get("env", {}) or {}, ensure_ascii=False, indent=2
+    )
     return render(
         request,
         "admin_templates.html",
         template_rows=_template_rows(request),
         editing=template,
         creating=creating,
+        env_text=env_text,
         stride=cfg.WORKSPACE_SLOT_STRIDE,
     )
 
@@ -1348,6 +1875,7 @@ def admin_save_template(
     ports_container: list[str] = Form(default=[]),
     ports_offset: list[str] = Form(default=[]),
     sidecars_json: str = Form(""),
+    env_json: str = Form(""),
     csrf: str = Form(""),
 ):
     check_csrf(request, csrf)
@@ -1369,9 +1897,11 @@ def admin_save_template(
                     for n, c, o in zip(ports_name, ports_container, ports_offset)
                 ],
                 "sidecars": [],
+                "env": {},
             },
             form_errors=errors,
             sidecars_raw=sidecars_json,
+            env_raw=env_json,
             stride=cfg.WORKSPACE_SLOT_STRIDE,
             back=True,
         )
@@ -1382,27 +1912,55 @@ def admin_save_template(
             sidecars = json.loads(sidecars_json)
         except json.JSONDecodeError as exc:
             return fail([f"sidecars JSON が不正です: {exc}"])
+        if not isinstance(sidecars, list):
+            return fail(["sidecars は JSON 配列である必要があります"])
+
+    env: dict = {}
+    if env_json.strip():
+        try:
+            parsed_env = json.loads(env_json)
+        except json.JSONDecodeError as exc:
+            return fail([f"env_json が JSON として不正です: {exc}"])
+        if not isinstance(parsed_env, dict):
+            return fail(["env は JSON object である必要があります"])
+        env = parsed_env
 
     ports = [
         {"name": n.strip(), "container": c.strip(), "offset": o.strip()}
         for n, c, o in zip(ports_name, ports_container, ports_offset)
         if n.strip() or c.strip() or o.strip()
     ]
-    spec = {
-        "id": template_id,
-        "name": name.strip() or template_id,
-        "description": description.strip(),
-        "image": image.strip(),
-        "ports": ports,
-        "sidecars": sidecars,
-    }
+    # Preserve unknown top-level keys from the existing definition (file or DB).
+    existing = copy.deepcopy(request.app.state.templates_map.get(template_id, {}))
+    for key in list(existing.keys()):
+        if key.startswith("_"):
+            existing.pop(key, None)
+    spec = existing
+    spec.update(
+        {
+            "id": template_id,
+            "name": name.strip() or template_id,
+            "description": description.strip(),
+            "image": image.strip(),
+            "ports": ports,
+            "sidecars": sidecars,
+            "env": env,
+        }
+    )
     errors = validate_spec(spec)
     if errors:
         return fail(errors)
+    for port in spec["ports"]:
+        port["container"] = int(port["container"])
+        port["offset"] = int(port["offset"])
 
     db.upsert_template_spec(template_id, spec)
-    db.audit(admin["username"], "save_template", f"{template_id} (ports={len(ports)})")
-    request.app.state.templates_map = load_templates(cfg.TEMPLATES_DIR)
+    db.audit(
+        admin["username"],
+        "save_template",
+        f"{template_id} (ports={len(ports)}, env={len(env)})",
+    )
+    reload_templates(request.app)
     return RedirectResponse(
         "/admin/templates?msg=テンプレートを保存しました。次回起動時に再作成されます",
         status_code=303,
@@ -1426,7 +1984,7 @@ def admin_delete_template(request: Request, template_id: str, csrf: str = Form("
         )
     db.delete_template_spec(template_id)
     db.audit(admin["username"], "delete_template", template_id)
-    request.app.state.templates_map = load_templates(cfg.TEMPLATES_DIR)
+    reload_templates(request.app)
     return RedirectResponse(
         "/admin/templates?msg=DB 上の定義を削除しました。ファイル由来の定義に戻る場合はそのまま復活します",
         status_code=303,
@@ -1468,7 +2026,19 @@ def admin_resources(request: Request):
                 "spark": db.container_cpu_spark(name),
             }
         )
-    return render(request, "admin_resources.html", resource_rows=rows)
+    health_snapshot = health.build_health(
+        manager(request),
+        request.app.state.templates_map,
+        getattr(request.app.state, "template_errors", []),
+        db.get_settings(),
+        getattr(request.app.state, "started_at", None),
+    )
+    return render(
+        request,
+        "admin_resources.html",
+        resource_rows=rows,
+        health=health_snapshot,
+    )
 
 
 def _is_float_in(raw: str, low: float, high: float) -> bool:
@@ -1503,7 +2073,12 @@ def admin_save_settings(
     llm_vision: str = Form("false"),
     llm_local_only: str = Form("true"),
     notify_webhook_url: str = Form(""),
+    notify_webhook_secret: str = Form(""),
+    notify_webhook_secret_clear: str = Form(""),
     notify_events: str = Form(""),
+    disk_warn_percent: str = Form(""),
+    disk_critical_free_mb: str = Form(""),
+    backup_stale_hours: str = Form(""),
     workspace_memory: str = Form(""),
     workspace_cpus: str = Form(""),
     workspace_pids: str = Form(""),
@@ -1521,6 +2096,61 @@ def admin_save_settings(
             detail="ホスト名またはIPアドレスのみ入力してください（http:// 、ポート、パスは不要）。",
             back="/admin/settings",
         )
+    url_value, url_error = notifier.validate_webhook_url(notify_webhook_url)
+    if url_value is None:
+        return render(
+            request,
+            "error.html",
+            title="Webhook URL を設定できませんでした",
+            detail=url_error,
+            back="/admin/settings",
+        )
+    existing_settings = db.get_settings()
+    existing_secret = existing_settings.get("notify_webhook_secret", "")
+    if notify_webhook_secret_clear.strip().lower() in {"1", "true", "on", "yes"}:
+        secret_value = ""
+    elif notify_webhook_secret.strip():
+        candidate_secret = notify_webhook_secret.strip()
+        if not 1 <= len(candidate_secret) <= 512:
+            return render(
+                request,
+                "error.html",
+                title="Webhook 署名秘密を設定できませんでした",
+                detail="署名秘密は 1〜512 文字で入力してください。",
+                back="/admin/settings",
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate_secret):
+            return render(
+                request,
+                "error.html",
+                title="Webhook 署名秘密を設定できませんでした",
+                detail="署名秘密に制御文字は使えません。",
+                back="/admin/settings",
+            )
+        secret_value = candidate_secret
+    else:
+        secret_value = existing_secret
+
+    current_monitoring = health.parse_monitoring_settings(existing_settings)
+    monitoring_values: dict[str, str] = {}
+    for key, raw in (
+        ("disk_warn_percent", disk_warn_percent),
+        ("disk_critical_free_mb", disk_critical_free_mb),
+        ("backup_stale_hours", backup_stale_hours),
+    ):
+        if not (raw or "").strip():
+            monitoring_values[key] = str(current_monitoring[key])
+            continue
+        value, error = health.validate_monitoring_value(key, raw)
+        if error:
+            return render(
+                request,
+                "error.html",
+                title="監視設定を保存できませんでした",
+                detail=error,
+                back="/admin/settings",
+            )
+        monitoring_values[key] = str(value)
     try:
         idle = max(0, int(idle_minutes))
     except ValueError:
@@ -1544,10 +2174,12 @@ def admin_save_settings(
         "llm_reasoning": "true" if llm_reasoning in {"true", "on", "1"} else "false",
         "llm_vision": "true" if llm_vision in {"true", "on", "1"} else "false",
         "llm_local_only": "true" if llm_local_only in {"true", "on", "1"} else "false",
-        "notify_webhook_url": notify_webhook_url.strip(),
+        "notify_webhook_url": url_value,
+        "notify_webhook_secret": secret_value,
         "notify_events": ",".join(
             sorted({e.strip() for e in notify_events.split(",") if e.strip() in NOTIFY_EVENTS})
         ),
+        **monitoring_values,
         "workspace_memory": (
             workspace_memory.strip().lower()
             if re.fullmatch(r"\d{1,6}(?:kb|mb|gb|k|m|g)?", workspace_memory.strip().lower())
@@ -1565,6 +2197,12 @@ def admin_save_settings(
         ),
     }
     db.save_settings(values)
+    enabled_events = set(values["notify_events"].split(",")) if values["notify_events"] else set()
+    for event_name in NOTIFY_EVENTS - enabled_events:
+        try:
+            db.delete_notify_deliveries_by_event(event_name)
+        except Exception:
+            log.exception("could not purge pending notifications for %s", event_name)
     db.audit(admin["username"], "save_settings")
     if restart_running:
         settings = db.get_settings()
@@ -1590,19 +2228,445 @@ def admin_save_settings(
     return RedirectResponse("/admin/settings?msg=設定を保存しました", status_code=303)
 
 
-@app.get("/healthz")
-def healthz(request: Request):
-    docker_ok = True
+@app.post("/admin/settings/webhook-test")
+def admin_test_webhook(request: Request, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    settings = db.get_settings()
+    url = (settings.get("notify_webhook_url") or "").strip()
+    if not url:
+        return render(
+            request,
+            "error.html",
+            title="テスト送信できません",
+            detail="Webhook URL を保存してからテスト送信してください。",
+            back="/admin/settings",
+        )
+    secret = settings.get("notify_webhook_secret") or ""
+    ok, error = notifier.send_webhook(
+        url,
+        secret,
+        "test",
+        "DevHub: Webhook テスト通知",
+        f"test:{int(time.time())}",
+        timeout=5,
+    )
+    if ok:
+        db.audit(admin["username"], "test_webhook", "ok")
+        msg_text = "テスト通知を送信しました"
+    else:
+        db.audit(admin["username"], "test_webhook", f"failed {error}")
+        msg_text = f"テスト通知の送信に失敗しました: {error}"
+    return RedirectResponse(
+        f"/admin/settings?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.get("/admin/notifications", response_class=HTMLResponse)
+def admin_notifications(request: Request, status: str = ""):
+    require_admin(request)
+    status_filter = status if status in {"pending", "sent", "dead"} else ""
+    rows = db.list_notify_deliveries(
+        limit=100, status=status_filter or None
+    )
+    return render(
+        request,
+        "admin_notifications.html",
+        deliveries=rows,
+        status_filter=status_filter,
+        events=sorted(NOTIFY_EVENTS),
+    )
+
+
+@app.post("/admin/notifications/retry")
+def admin_retry_notification(
+    request: Request,
+    key: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    key = key.strip()
+    if key and db.retry_notify_delivery(key):
+        db.audit(admin["username"], "retry_notification", key[:200])
+        msg_text = "通知の再送を予約しました (次の60秒パスで送信されます)"
+    else:
+        msg_text = "再送対象が見つかりませんでした"
+    return RedirectResponse(
+        f"/admin/notifications?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+def _backup_views() -> list[dict]:
+    views = []
+    rows = list(db.list_backup_runs(limit=50))
+    for row in rows:
+        entry = dict(row)
+        stamp = row["stamp"]
+        directory = None
+        manifest = None
+        items: list[dict] = []
+        volumes: list[dict] = []
+        manifest_error = ""
+        if backups.validate_stamp(stamp):
+            directory = backups.backup_dir_for_stamp(stamp)
+            manifest_path = directory / "manifest.json"
+            if manifest_path.is_file():
+                try:
+                    parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    parsed = None
+                    manifest_error = "manifest.json を読めません"
+                if isinstance(parsed, dict):
+                    manifest = parsed
+                    raw_volumes = parsed.get("volumes")
+                    if isinstance(raw_volumes, list):
+                        volumes = [v for v in raw_volumes if isinstance(v, dict)]
+                    raw_items = parsed.get("items")
+                    if isinstance(raw_items, list):
+                        for item in raw_items:
+                            if not isinstance(item, dict):
+                                continue
+                            rel = item.get("path")
+                            target = (
+                                backups.safe_backup_path(directory, rel)
+                                if isinstance(rel, str)
+                                else None
+                            )
+                            items.append(
+                                {
+                                    "path": rel if isinstance(rel, str) else "",
+                                    "size": item.get("size", 0),
+                                    "exists": bool(target and target.is_file()),
+                                }
+                            )
+        entry.update(
+            {
+                "directory_exists": bool(directory and directory.is_dir()),
+                "manifest": manifest,
+                "manifest_error": manifest_error,
+                "items": items,
+                "volumes": volumes,
+            }
+        )
+        views.append(entry)
+    return views
+
+
+def _backup_summary() -> dict:
+    settings = db.get_settings()
+    last_ok = db.last_successful_backup()
+    latest = db.latest_backup_run()
+    enabled = str(settings.get("backup_enabled", "true")).strip().lower() in {
+        "true",
+        "1",
+        "on",
+        "yes",
+    }
+    return {
+        "enabled": enabled,
+        "interval_hours": settings.get("backup_interval_hours", "24"),
+        "keep": settings.get("backup_keep", "7"),
+        "last_ok_at": last_ok["finished_at"] if last_ok else None,
+        "last_size": last_ok["size_bytes"] if last_ok else None,
+        "latest_status": latest["status"] if latest else None,
+    }
+
+
+@app.get("/admin/backups", response_class=HTMLResponse)
+def admin_backups(request: Request):
+    require_admin(request)
+    lock = getattr(request.app.state, "backup_lock", None)
+    return render(
+        request,
+        "admin_backups.html",
+        backup_views=_backup_views(),
+        backup_summary=_backup_summary(),
+        backup_running=bool(lock and lock.locked()),
+    )
+
+
+@app.post("/admin/backups")
+async def admin_backups_run(request: Request, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    lock = getattr(request.app.state, "backup_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        request.app.state.backup_lock = lock
+    if not lock.acquire(blocking=False):
+        msg_text = "バックアップは既に実行中です"
+        return RedirectResponse(
+            f"/admin/backups?msg={urllib.parse.quote(msg_text)}", status_code=303
+        )
+    app_obj = request.app
+    db.audit(admin["username"], "backup_start", "manual")
+
+    async def _runner():
+        try:
+            await asyncio.to_thread(_run_backup_safe, app_obj, "manual")
+        finally:
+            lock.release()
+
+    asyncio.create_task(_runner())
+    msg_text = "バックアップを開始しました。結果は一覧で確認してください"
+    return RedirectResponse(
+        f"/admin/backups?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.post("/admin/backups/settings")
+def admin_backup_settings(
+    request: Request,
+    backup_enabled: str = Form(""),
+    backup_interval_hours: str = Form(""),
+    backup_keep: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    values, error = backups.validate_backup_settings(
+        backup_enabled, backup_interval_hours, backup_keep
+    )
+    if error or values is None:
+        return render(
+            request,
+            "error.html",
+            title="バックアップ設定を保存できませんでした",
+            detail=error or "入力が不正です",
+            back="/admin/backups",
+        )
+    db.save_settings(values)
+    db.audit(
+        admin["username"],
+        "save_backup_settings",
+        f"enabled={values['backup_enabled']} interval={values['backup_interval_hours']} keep={values['backup_keep']}",
+    )
+    return RedirectResponse(
+        f"/admin/backups?msg={urllib.parse.quote('バックアップ設定を保存しました')}",
+        status_code=303,
+    )
+
+
+@app.post("/admin/backups/{stamp}/delete")
+def admin_backup_delete(request: Request, stamp: str, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    if not backups.validate_stamp(stamp):
+        raise HTTPException(status_code=404)
+    directory = backups.backup_dir_for_stamp(stamp)
+    existed = directory.is_dir()
+    if existed:
+        shutil.rmtree(directory, ignore_errors=True)
+    db.delete_backup_run(stamp)
+    db.audit(admin["username"], "delete_backup", stamp)
+    msg_text = "バックアップを削除しました" if existed else "対象のバックアップは存在しませんでした"
+    return RedirectResponse(
+        f"/admin/backups?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.post("/admin/backups/{stamp}/restore/volume")
+def admin_restore_volume(
+    request: Request,
+    stamp: str,
+    volume: str = Form(""),
+    confirm: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    if not confirm:
+        return render(
+            request,
+            "error.html",
+            title="復元できません",
+            detail="確認チェックボックスを入れてください。",
+            back="/admin/backups",
+        )
+    if not backups.validate_stamp(stamp) or not backups.validate_volume_name(volume):
+        raise HTTPException(status_code=404)
     try:
-        request.app.state.manager.client.ping()
-    except Exception:
-        docker_ok = False
+        _directory, manifest = backups.load_verified_manifest(stamp)
+    except backups.BackupError as exc:
+        return render(
+            request, "error.html", title="復元できません", detail=str(exc), back="/admin/backups"
+        )
+    meta = next(
+        (
+            entry
+            for entry in manifest.get("volumes", [])
+            if isinstance(entry, dict) and entry.get("volume") == volume
+        ),
+        None,
+    )
+    if meta is None:
+        return render(
+            request,
+            "error.html",
+            title="復元できません",
+            detail="このバックアップに指定の volume は含まれていません。",
+            back="/admin/backups",
+        )
+    labels = meta.get("labels") or {}
+    container_name = labels.get("devhub.workspace")
+    if container_name:
+        for project in db.list_projects():
+            if project["slug"] != "default" or project["container_name"] != container_name:
+                continue
+            try:
+                if manager(request).status(project) == "running":
+                    return render(
+                        request,
+                        "error.html",
+                        title="復元できません",
+                        detail="先に該当ユーザーのワークスペースを停止してください。",
+                        back="/admin/backups",
+                    )
+            except Exception:
+                pass
+    try:
+        backups.restore_volume(request.app, stamp, volume)
+    except Exception as exc:
+        log.warning("volume restore failed for %s: %s", stamp, str(exc)[:200])
+        db.audit(
+            admin["username"],
+            "restore_volume_failed",
+            f"stamp={stamp} volume={volume} {str(exc)[:200]}",
+        )
+        return render(
+            request,
+            "error.html",
+            title="volume の復元に失敗しました",
+            detail=str(exc)[:500],
+            back="/admin/backups",
+        )
+    db.audit(admin["username"], "restore_volume", f"stamp={stamp} volume={volume}")
+    msg_text = f"volume {volume} を復元しました"
+    return RedirectResponse(
+        f"/admin/backups?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.post("/admin/backups/{stamp}/restore/portal-db")
+def admin_restore_portal_db(
+    request: Request,
+    stamp: str,
+    confirm_stamp: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    if not backups.validate_stamp(stamp):
+        raise HTTPException(status_code=404)
+    if confirm_stamp.strip() != stamp:
+        return render(
+            request,
+            "error.html",
+            title="ポータル DB を復元できません",
+            detail="確認文字列が stamp と一致しません。",
+            back="/admin/backups",
+        )
+    lock = getattr(request.app.state, "backup_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        request.app.state.backup_lock = lock
+    if not lock.acquire(blocking=False):
+        return render(
+            request,
+            "error.html",
+            title="ポータル DB を復元できません",
+            detail="バックアップまたは復元が実行中です。完了後に再試行してください。",
+            back="/admin/backups",
+        )
+    try:
+        backups.restore_portal_db(request.app, stamp, reload_templates)
+    except Exception as exc:
+        log.warning("portal db restore failed for %s: %s", stamp, str(exc)[:200])
+        return render(
+            request,
+            "error.html",
+            title="ポータル DB の復元に失敗しました",
+            detail=str(exc)[:500],
+            back="/admin/backups",
+        )
+    finally:
+        lock.release()
+    msg_text = "ポータル DB を復元しました"
+    return RedirectResponse(
+        f"/admin/backups?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.get("/admin/backups/{stamp}/file/{path:path}")
+def admin_backup_file(request: Request, stamp: str, path: str):
+    require_admin(request)
+    if not backups.validate_stamp(stamp):
+        raise HTTPException(status_code=404)
+    directory = backups.backup_dir_for_stamp(stamp)
+    try:
+        _directory, manifest = backups.load_verified_manifest(stamp)
+    except backups.BackupError:
+        raise HTTPException(status_code=404)
+    if backups.find_manifest_item(manifest, path) is None:
+        raise HTTPException(status_code=404)
+    target = backups.safe_backup_path(directory, path)
+    if target is None or not target.is_file():
+        raise HTTPException(status_code=404)
+    return FileResponse(
+        target,
+        media_type="application/octet-stream",
+        filename=target.name,
+    )
+
+
+@app.get("/healthz")
+def healthz(request: Request, strict: str = ""):
+    snapshot = health.build_health(
+        manager(request),
+        request.app.state.templates_map,
+        getattr(request.app.state, "template_errors", []),
+        db.get_settings(),
+        getattr(request.app.state, "started_at", None),
+    )
+    strict_on = strict.strip().lower() in {"1", "true", "yes", "on"}
+    status_code = health.health_status_code(snapshot, strict_on)
     return JSONResponse(
-        {
-            "ok": docker_ok,
-            "docker": docker_ok,
-            "templates": sorted(request.app.state.templates_map.keys()),
-        }
+        snapshot,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/metrics")
+def metrics(request: Request):
+    token = cfg.METRICS_TOKEN
+    if not token:
+        raise HTTPException(status_code=404)
+    header = request.headers.get("Authorization", "")
+    expected = f"Bearer {token}"
+    if not hmac.compare_digest(header, expected):
+        return Response(
+            "unauthorized\n",
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+            media_type="text/plain; charset=utf-8",
+        )
+    try:
+        snapshot = health.build_health(
+            manager(request),
+            request.app.state.templates_map,
+            getattr(request.app.state, "template_errors", []),
+            db.get_settings(),
+            getattr(request.app.state, "started_at", None),
+        )
+        body = health.render_metrics(snapshot)
+    except Exception:
+        log.exception("metrics rendering failed")
+        body = "devhub_up 1\n"
+    return Response(
+        body,
+        media_type="text/plain; version=0.0.4; charset=utf-8",
     )
 
 
@@ -1719,21 +2783,36 @@ def _probe_pass(app: FastAPI) -> None:
 # ------------------------------------------------------------------- notify
 
 
-NOTIFY_EVENTS = {"idle_stop", "start_blocked", "probe_down"}
+NOTIFY_EVENTS = {
+    "idle_stop",
+    "start_blocked",
+    "probe_down",
+    "disk_low",
+    "backup_failed",
+    "backup_stale",
+}
+NOTIFY_MAX_ATTEMPTS = 5
+NOTIFY_BACKOFF = (60, 300, 900, 3600)
 
 
-def _notify(url: str, text: str) -> bool:
-    """POST {"text": ...} to the webhook. Never logs the URL (it may carry a key)."""
-    payload = json.dumps({"text": text}).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=payload, headers={"Content-Type": "application/json"}
-    )
+def _notify(url: str, text: str, *, event: str = "idle_stop", delivery_key: str = "") -> bool:
+    """Send a notification through notifier.send_webhook (plan 14).
+
+    Kept as a thin wrapper so older call sites stay readable. Never logs the
+    URL or any secret.
+    """
+    settings = db.get_settings()
+    secret = settings.get("notify_webhook_secret", "") or ""
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return 200 <= resp.status < 300
+        ok, error = notifier.send_webhook(
+            url, secret, event, text, delivery_key or f"adhoc:{int(time.time())}"
+        )
     except Exception:
-        log.warning("webhook notify failed", exc_info=True)
+        log.warning("webhook notify failed (event=%s)", event)
         return False
+    if not ok:
+        log.warning("webhook notify failed (event=%s error=%s)", event, error)
+    return ok
 
 
 def _notify_audit_text(row) -> str:
@@ -1742,35 +2821,59 @@ def _notify_audit_text(row) -> str:
         return f"DevHub: {detail} をアイドル停止しました"
     if action == "start_blocked":
         return f"DevHub: {actor} のワークスペース起動をブロックしました（{detail}）"
+    if action == "disk_low":
+        match = re.search(r"used ([\d.]+)% free (\d+)MiB", detail or "")
+        if match:
+            percent, free_mb = match.group(1), int(match.group(2))
+            if free_mb >= 1024:
+                free_text = f"{free_mb / 1024:.1f}GiB"
+            else:
+                free_text = f"{free_mb}MiB"
+            return f"DevHub: ディスク使用率が {percent}% に達しました(空き {free_text})"
+        return f"DevHub: ディスク使用率が逼迫しています（{detail}）"
+    if action == "backup_failed":
+        return f"DevHub: バックアップに失敗しました: {detail}".strip()
+    if action == "backup_stale":
+        return "DevHub: バックアップが長期間成功していません" + (
+            f"（{detail}）" if detail else ""
+        )
     return f"DevHub: {action} {detail}".strip()
 
 
 def _notify_pass(app: FastAPI) -> None:
-    """Send webhook notifications for audit events and probe flaps (spec 04).
+    """Queue and deliver webhook notifications (spec 04, plan 14).
 
-    Every notification is keyed in notify_sent, so a cycle that fails to send
-    simply retries next cycle and a sent one never repeats.
+    Candidates from audit events and probe flaps are enqueued in
+    notify_deliveries; due rows are delivered with HMAC signing and a bounded
+    exponential backoff. Legacy notify_sent keys are still honoured so an
+    upgrade never double-sends.
     """
     settings = db.get_settings()
-    url = settings.get("notify_webhook_url", "").strip()
+    url = (settings.get("notify_webhook_url") or "").strip()
     if not url:
         return
+    secret = settings.get("notify_webhook_secret") or ""
     events = {e.strip() for e in settings.get("notify_events", "").split(",") if e.strip()}
     events &= NOTIFY_EVENTS
+    for event_name in NOTIFY_EVENTS - events:
+        db.delete_notify_deliveries_by_event(event_name)
     if not events:
         return
 
-    for row in db.recent_audit(sorted(events & {"idle_stop", "start_blocked"})):
+    audit_events = NOTIFY_EVENTS - {"probe_down"}
+    for row in db.recent_audit(sorted(events & audit_events)):
         key = f"audit:{row['id']}"
         if db.was_notified(key):
             continue
-        if _notify(url, _notify_audit_text(row)):
-            db.mark_notified(key)
+        text = _notify_audit_text(row)
+        db.ensure_notify_delivery(key, row["action"], text)
 
     if "probe_down" in events:
         docker_manager: DockerManager = app.state.manager
         running = set(docker_manager.running_workspaces())
-        containers = {int(p["user_id"]): p for p in db.list_projects() if p["slug"] == "default"}
+        containers = {
+            int(p["user_id"]): p for p in db.list_projects() if p["slug"] == "default"
+        }
         for project_id, port, checked_at in db.probe_flaps():
             key = f"probe:{project_id}:{port}:{checked_at}"
             if db.was_notified(key):
@@ -1783,8 +2886,150 @@ def _notify_pass(app: FastAPI) -> None:
             if not container or container["container_name"] not in running:
                 db.mark_notified(key)  # down because the user stopped it: not news
                 continue
-            if _notify(url, f"DevHub: {container['username']} の {project['name']} プレビュー :{port} が down に転落しました"):
+            text = (
+                f"DevHub: {container['username']} の {project['name']} "
+                f"プレビュー :{port} が down に転落しました"
+            )
+            db.ensure_notify_delivery(key, "probe_down", text)
+
+    now = db.now_iso()
+    for row in db.due_notify_deliveries(now, limit=10):
+        event_name = row["event"]
+        if event_name not in events:
+            continue
+        try:
+            ok, error = notifier.send_webhook(
+                url,
+                secret,
+                event_name,
+                row["text"],
+                row["dedupe_key"],
+            )
+        except Exception:
+            ok, error = False, "internal_error"
+        if ok:
+            db.mark_notified(row["dedupe_key"])
+            db.record_notify_success(row["dedupe_key"], now)
+        else:
+            db.record_notify_failure(
+                row["dedupe_key"],
+                error,
+                now,
+                max_attempts=NOTIFY_MAX_ATTEMPTS,
+                backoff=NOTIFY_BACKOFF,
+            )
+    db.prune_notify_deliveries()
+
+
+# ------------------------------------------------------------------- health pass
+
+
+def _health_pass(app: FastAPI) -> None:
+    """Record at most one disk_low / backup_stale audit per UTC day (plan 11)."""
+    settings = db.get_settings()
+    monitoring = health.parse_monitoring_settings(settings)
+    now = datetime.now(timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+
+    try:
+        back_dir = Path(cfg.BACKUP_DIR)
+        target = back_dir if back_dir.exists() else Path(cfg.DATA_DIR)
+        usage = shutil.disk_usage(target)
+        used_percent = round(100.0 * usage.used / usage.total, 1) if usage.total else 0.0
+        free_mb = int(usage.free // (1024 * 1024))
+    except Exception:
+        usage = None
+        used_percent = 0.0
+        free_mb = 0
+    warn_threshold = monitoring["disk_warn_percent"]
+    if usage is not None and warn_threshold > 0 and used_percent >= warn_threshold:
+        key = f"alarm:disk_low:{day}"
+        if not db.was_notified(key):
+            db.audit(
+                "system",
+                "disk_low",
+                f"used {used_percent:.1f}% free {free_mb}MiB",
+            )
+            db.mark_notified(key)
+
+    backup_enabled = str(settings.get("backup_enabled", "true")).strip().lower() in {
+        "true",
+        "1",
+        "on",
+        "yes",
+    }
+    if backup_enabled:
+        try:
+            last_ok = db.last_successful_backup()
+        except Exception:
+            last_ok = None
+        stale = True
+        if last_ok is not None:
+            try:
+                finished = datetime.fromisoformat(str(last_ok["finished_at"]))
+                if finished.tzinfo is None:
+                    finished = finished.replace(tzinfo=timezone.utc)
+                age_hours = (now - finished).total_seconds() / 3600.0
+                stale = age_hours > monitoring["backup_stale_hours"]
+            except (TypeError, ValueError):
+                stale = True
+        if stale:
+            key = f"alarm:backup_stale:{day}"
+            if not db.was_notified(key):
+                last_ok_at = last_ok["finished_at"] if last_ok is not None else None
+                db.audit("system", "backup_stale", f"last_ok={last_ok_at or 'never'}")
                 db.mark_notified(key)
+
+
+# ------------------------------------------------------------------- backups loop
+
+
+def _run_backup_safe(app: FastAPI, trigger: str) -> None:
+    """Run one backup under the non-blocking lock; never raises to the caller."""
+    lock = getattr(app.state, "backup_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        app.state.backup_lock = lock
+    if not lock.acquire(blocking=False):
+        log.info("backup skipped (%s): already running", trigger)
+        return
+    try:
+        backups.run_backup(app, trigger)
+    except backups.BackupError as exc:
+        log.warning("backup failed (%s): %s", trigger, str(exc)[:200])
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("backup crashed (%s): %s", trigger, str(exc)[:200])
+        try:
+            db.audit(
+                "system",
+                "backup_failed",
+                f"trigger={trigger} {str(exc)[:300]}",
+            )
+        except Exception:
+            log.exception("could not audit backup failure")
+    finally:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
+
+
+async def _backup_loop(app: FastAPI) -> None:
+    while True:
+        await asyncio.sleep(60)
+        try:
+            settings = db.get_settings()
+            latest = db.latest_backup_run()
+            if latest is not None and latest["status"] == "running":
+                continue
+            if backups.backup_due(settings, latest):
+                await asyncio.to_thread(_run_backup_safe, app, "scheduled")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("backup loop failed")
 
 
 JST = timezone(timedelta(hours=9))
@@ -1834,6 +3079,7 @@ def provision_projects_no_request(app: FastAPI, workspace) -> None:
     try:
         for project in db.list_projects(int(workspace["user_id"])):
             docker_manager.provision_project(workspace, project)
+        sync_user_git_credentials(app, int(workspace["user_id"]), configure=False)
         docker_manager.run_configure(workspace)
     except Exception as exc:
         log.warning("auto_start provisioning failed for %s: %s", workspace["container_name"], exc)
@@ -1851,7 +3097,15 @@ def _stats_pass(app: FastAPI) -> None:
 async def _idle_loop(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(60)
-        for pass_fn in (_idle_pass, _probe_pass, _activity_pass, _schedule_pass, _stats_pass, _notify_pass):
+        for pass_fn in (
+            _idle_pass,
+            _probe_pass,
+            _activity_pass,
+            _schedule_pass,
+            _stats_pass,
+            _health_pass,
+            _notify_pass,
+        ):
             try:
                 await asyncio.to_thread(pass_fn, app)
             except asyncio.CancelledError:

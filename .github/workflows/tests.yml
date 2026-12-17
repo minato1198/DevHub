@@ -1,0 +1,26 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            platform/requirements.txt
+            platform/requirements-dev.txt
+      - name: Install dependencies
+        run: pip install -r platform/requirements-dev.txt
+      - name: Compile check
+        run: python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py
+      - name: Shell syntax check
+        run: bash -n scripts/*.sh
+      - name: Run tests
+        run: pytest -q

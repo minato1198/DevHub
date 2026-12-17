@@ -28,6 +28,8 @@ Windows Server
 | Docker | Engine 29.x + compose plugin。ユーザー `dev` は docker グループ所属 |
 | ポータル | FastAPI + SQLite + Docker SDK。ポート `8090` (host network) |
 | 認証 | ポータル独自アカウント（scrypt + セッションCookie）。社内LANのみ |
+| アカウント | `/account` で表示名とパスワードを変更。パスワード変更・管理者リセットで `session_version` が上がり、他の既存セッションは失効（操作中のセッションは継続） |
+| Git 認証 | `/account/git` でホスト別に PAT / パスフレーズなし SSH 秘密鍵を登録。Fernet 暗号化で DB 保存し、稼働中コンテナへ再作成なしで exec 同期。GitHub は `gh` CLI で `gh pr create` 可 |
 | モデル | `local/qwen3.8-flash-next-iq3_xxs`（Qwen3.8 Flash Next, 131072 ctx / 32000 out, 推論・画像入力対応） |
 | OpenCode | 各コンテナで `opencode serve --hostname 0.0.0.0 --port 4096 --service` |
 | 自動ログイン | ポータルがワークスペース内で `opencode pair --url http://<host>:<port>` を適用し、発行されたセッション Cookie(`opencode_session_<port>`, 30日)をブラウザに渡して `/home/dev/workspace` のセッションへ直接リダイレクト |
@@ -41,6 +43,9 @@ Windows Server
 | アイドル停止 | CPU とネットワークが3分連続で静止し、かつ最終利用から `IDLE_MINUTES` 経過で停止 |
 | 設定反映 | 構成の指紋（`devhub.config` ラベル）が変わったコンテナは次回起動時に自動再作成 |
 | 同時起動 | 既定8個まで（`MAX_RUNNING_WORKSPACES`、0で無制限）。超過時は起動を拒否 |
+| バックアップ | portal DB・秘密鍵・全 managed volume を `DEVHUB_BACKUP_DIR`（既定 `/data/backups`）へ定期保存。管理者画面 `/admin/backups` で手動実行・ダウンロード・復元 |
+| 監視 | `/healthz`（DB/ディスク/バックアップ/テンプレート/稼働数）、`/admin/resources` サマリ、`/metrics`（Prometheus、`DEVHUB_METRICS_TOKEN` 設定時のみ） |
+| 通知 | Webhook に HMAC-SHA256 署名・バックオフ再試行・配信履歴（`/admin/notifications`）。イベントは `idle_stop` / `start_blocked` / `probe_down` / `disk_low` / `backup_failed` / `backup_stale` |
 | ネットワーク | WSL `mirrored` モード（Windows と同じ LAN IP。portproxy 不要）。詳細は「LAN 公開方式」 |
 
 テンプレート:
@@ -61,6 +66,8 @@ Copy-Item .env.example .env
 notepad .env      # DEVHUB_PUBLIC_HOST, SESSION_SECRET, 管理者パスワード, LLM を設定
 
 # 2. イメージのビルド（base → 全テンプレート）
+#    `base/` には gh CLI (v2.108.0 固定) と Git 認証同期スクリプトが入るため、
+#    既存環境でもコード更新後は必ず再ビルドする
 wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && bash scripts/build-images.sh"
 
 # 3. ポータル起動（--build で portal イメージも更新）
@@ -133,6 +140,20 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
 - テストは OpenCode が応答するまで最大 120 秒待機します。失敗時は
   `docker logs devhub-ws-alice` を確認してください。
 
+### 既存環境からの更新
+
+- ポータルを再ビルドして起動し直します（`.\scripts\start-platform.ps1`）。
+  依存に `cryptography` が追加されています。
+- `base` イメージに `gh` CLI と `devhub-git-sync.py` が追加されたため、
+  `scripts/build-images.sh` で base と全テンプレートを再ビルドしてください
+  （既存コンテナは次回起動時に新しいイメージへ再作成されます）。
+- DB は起動時に冪等に自動移行します（v4 → v5 `git_credentials` → v6 `backup_runs`
+  → v7 `users.session_version` → v8 `notify_deliveries`）。v7 適用後は既存セッションが
+  `session_version` を持たないため、**全ユーザーが一度再ログイン**します。
+  v5/v6/v8 は追加テーブルのみでダウンタイムはありません。
+- バックアップ機能は既定で有効です（24 時間ごと・保持 7 件）。`devhub/base:latest`
+  を helper コンテナに使うので、base イメージを削除しないでください。
+
 ## 使い方
 
 1. ユーザーはポータルにログインする。
@@ -175,9 +196,13 @@ templates/<id>/
 }
 ```
 
-- `offset` はユーザーのベースポートからの加算値です。`offset: 0` は OpenCode 用に予約され、
-  未指定なら自動で追加されます。
-- `env` はメインコンテナへ渡す追加環境変数です。
+- `ports` には `offset: 0`（OpenCode、`container: 4096` 固定）を**ちょうど 1 個**含めます。
+  自動補完はされません。追加ポートの `offset` は `1`〜`WORKSPACE_SLOT_STRIDE - 1`
+  （既定 1〜9）で重複不可、`container` は 1〜65535、`name` は 1〜32 文字で重複不可です。
+- `env` はメインコンテナへ渡す追加環境変数です。キーは `[A-Z][A-Z0-9_]{0,63}` で最大 50 個、
+  値は文字列・1 キー 4096 文字以内・合計 32 KiB 以内です。`PATH` `HOME` `USER` `SHELL`
+  `PWD` `TMPDIR` `LANG` と `LLM_*` / `DEVHUB_*` / `OPENCODE_*` の接頭辞は予約済みで
+  登録できません。エラーメッセージに env の値は出ません。
 - `sidecars` はプラットフォームが同じネットワークに起動します。例:
 
 ```json
@@ -195,7 +220,20 @@ templates/<id>/
 ```
 
 サイドカーの `name` はそのワークスペース専用ネットワーク内の DNS エイリアスになります
-（上の例では `db`）。サイドカーも `unless-stopped` で起動し、ワークスペース停止時に一緒に停止します。
+（上の例では `db`。小文字英数字とハイフン 1〜63 文字で重複不可）。サイドカーも
+`unless-stopped` で起動し、ワークスペース停止時に一緒に停止します。`env` の値は文字列・
+整数・真偽値（`LLM_*` は予約済み）、`volumes` は `name`（既定 `data`）と `/` で始まる
+安全な `target`（重複不可）、`memory` は 6MiB〜1TiB（例 `512m`）、`cpus` は 0.1〜64、
+`pids` は 32〜1000000、`command` は空でない文字列または文字列の配列です。数値項目に
+真偽値は使えません。
+
+`template.json` の検証は全項目を一括で行い、問題は日本語のエラー一覧として
+管理画面（`/admin/templates`）に表示されます。起動時・再読込時に不正なファイルや
+DB 上書きは**そのテンプレートだけスキップ**され、理由は `/healthz` の
+`template_errors` と `/admin/resources` に表示されます（1 ファイルの誤りでポータル全体は
+止まりません）。管理画面で保存すると、ファイル由来テンプレートの `env` や未知の
+トップレベルキーも保持されます。保存に失敗した場合も入力中の `sidecars` / `env` の
+JSON は再表示されます。
 
 テンプレートを変更したら `scripts/build-images.sh` で再ビルドします。イメージの ID が
 変わるとポータルは次回起動時にコンテナを自動で再作成するので、同じテンプレートを
@@ -266,6 +304,187 @@ nat モードでも外向き通信は通りますが、LLM 側のファイアウ
 同じ経路で次回起動時に新しいイメージへ切り替わります。home volume と OpenCode の
 セッションは保持されます。
 
+## Git 認証
+
+ユーザーは `/account/git`（ナビ「Git 認証」）で、ホストごとに次の認証情報を登録・更新・削除できます。
+
+- **Personal Access Token (PAT)**: HTTPS 用。`host`（例 `github.com`。scheme・ポート・パスは付けずホスト名のみ）、任意の `username`（空なら `x-access-token`）、任意の `label`、PAT 本文。GitLab は `oauth2` などを UI のヒントに従って指定します。
+- **SSH 秘密鍵**: パスフレーズなしの OpenSSH 形式のみ。保存時に公開鍵と `SHA256:...` フィンガープリントを導出して画面に表示します。公開鍵を GitHub / GitLab に登録してから使ってください。
+
+1 ユーザーは同一ホストに PAT と SSH の両方を登録でき、上限は 20 件です。編集画面で秘密欄を空のまま保存すると既存の秘密（SSH は公開鍵も）を維持します。他ユーザーの認証情報 ID への操作は 404 です。
+
+- **保存形式と鍵**: 秘密は Fernet で暗号化し、DB の `git_credentials.secret_enc` には暗号文のみを保存します。暗号化鍵は `/data/secrets-key`（`DEVHUB_SECRETS_KEY_FILE` で変更可、初回利用時に 32 バイトを生成して mode 0600）。バックアップ（後述）にはこの鍵も含まれますが、**鍵ファイルと DB の両方が揃わないと復号できません**。ポータルデータ volume の DB と鍵はセットで保管してください。UI・監査ログ・アプリログ・コンテナ環境変数・プロセス引数・構成指紋に平文は出ません。
+- **ワークスペースへの反映**: 保存・削除時に、対象ユーザーの稼働中コンテナへ exec で即時同期します（コンテナは再作成しません）。停止中なら次回起動時に同期します。同期対象は `~/.config/git/devhub-credentials`（PAT、mode 600）、`~/.ssh/devhub_<id>_<host>`（SSH 秘密鍵、mode 600）、`~/.ssh/config` の `# >>> devhub managed >>>` ブロック、`~/.config/devhub/git/state.json`（秘密を含まない適用状態）、GitHub ホストの PAT に対する `gh auth login` です。同期に失敗しても保存自体は成功し、次回起動または次回保存時に再同期されます。
+- 認証情報はユーザー単位（1 ユーザー 1 コンテナ）で管理します。**登録先ホストは commit 対象にしないでください**。`AGENTS.md` にも秘密ファイルを `cat`・ログ出力・コミットしない旨と、push / PR 作成はユーザーの依頼があるまで行わない既存方針を記載します。
+- GitHub ホスト（`github.com` / `*.github.com`）に PAT を登録すると `gh` CLI が認証済みになり、ワークスペース内で `gh pr create` が使えます（`gh auth status` で確認）。`gh` は `base/Dockerfile` に固定バージョン v2.108.0・SHA256 検証で導入しています。`base` 更新後は `scripts/build-images.sh` で全イメージを再ビルドしてください。
+- 監査ログには `git_credential_save` / `git_credential_delete`（ホスト名・種別のみ）を記録します。
+
+## アカウントとセッション
+
+- `/account`（ナビ「アカウント」）で表示名（strip 後 1〜60 文字、制御文字禁止）とパスワードを変更できます。パスワード変更には現在のパスワード確認、10〜200 文字、現在と異なる値、確認欄との一致が必要です。
+- 自分のパスワードを変更すると、操作中のセッションは新しい CSRF トークンで継続し、**同じユーザーの他のセッションはすべて失効**します。
+- 管理者が `/admin/users` でパスワードをリセットした場合も、対象ユーザーの既存セッションは即時失効します（対象ユーザーは再ログインが必要）。管理者が自分自身をリセットすると `/login?expired=1` へ遷移します。
+- 期限切れセッションでページを開くと `/login?expired=1` にリダイレクトされ、「セッションの有効期限が切れました」と表示されます。
+- 監査アクションは `update_profile` / `change_password` / `change_password_failed` / `reset_password` で、パスワードやハッシュの値は記録しません。
+- スキーマ v7 で `users.session_version` を追加しました。移行直後は既存 Cookie に `sv` がないため、全ユーザーが一度再ログインする必要があります。
+
+## バックアップと復元
+
+### 自動バックアップ
+
+- 既定で有効（`backup_enabled=true`）、24 時間ごと（`backup_interval_hours=24`、1〜168 時間）、成功分を 7 件保持（`backup_keep=7`、1〜60 件）。60 秒ごとのバックグラウンドで設定を確認し、初回は起動後 1 分以内、失敗後は 60 分後に再試行します。手動実行はいつでも可能です。
+- 保存先は `DEVHUB_BACKUP_DIR`（既定 `/data/backups`）。1 回のバックアップは `/data/backups/<UTC stamp>/`（例 `20261216T030000Z`、mode 700）に作ります。実行中は `<stamp>.partial` に書き、検証後に `os.replace` で確定するので、途中失敗で既存バックアップは壊れません。失敗時は `.partial` を削除し、空き容量が `DEVHUB_BACKUP_MIN_FREE_BYTES`（既定 512 MiB）未満なら開始前に中止します。
+- **対象**: `portal.db`（SQLite backup API による WAL 安全なスナップショット）、`secrets-key`（存在時）、`session-secret`（存在時）、`bundles.tar.gz`（`/data/bundles` がある場合）、`devhub.managed=true` ラベル付き volume（`devhub-home-<user>` とサイドカー volume。portal データ volume 自身は除外）の `volumes/<name>.tar.gz`、各ファイルの size/sha256 を記録した `manifest.json`。
+- **対象外**: `.env`、compose ファイル、テンプレート定義・リポジトリ。これらは git / ホスト側で管理してください。volume の tar 化には `DEVHUB_BACKUP_HELPER_IMAGE`（既定 `devhub/base:latest`）の一時 helper コンテナを使います。base イメージを削除しないでください。
+- 管理者画面 `/admin/backups`（ナビ「バックアップ」）で、有効/無効・間隔・保持数の設定、サマリ、バックアップ一覧、**今すぐバックアップ**、個別ファイルのダウンロード（manifest に載るパスのみ）、削除ができます。監査には `backup_start` / `backup_complete` / `backup_failed` / `prune_backup` / `delete_backup` / `save_backup_settings` / `restore_volume` / `restore_portal_db` などが残ります。
+- バックアップはポータルデータ volume 内にあるため、ディスク障害に備えて `/admin/backups` からダウンロードするか、ホストの別場所へコピーしてください（例）:
+
+```powershell
+wsl -d devhub -u dev -- docker run --rm --entrypoint bash -v devhub_devhub-portal-data:/portal-data:ro -v /mnt/c/DevHubBackups:/out devhub/base:latest -lc "mkdir -p /out && cp -a /portal-data/backups/. /out/"
+```
+
+### 復元
+
+管理者専用・CSRF 必須です。復元前に manifest の sha256 とパスを検証し、改ざん・欠損があれば拒否します。
+
+- **ユーザー volume の復元**: `/admin/backups` の「volume を復元」で対象 volume と確認チェックを入れます。対象ユーザーのコンテナが running の場合は拒否されます（先に停止）。存在しない volume は manifest のラベル付きで再作成してから、中身を空にして tar を展開します。バックアップ以後の変更は失われます。
+- **ポータル DB の復元**: `confirm_stamp` に stamp と完全一致する文字列を入力します。バックアップ DB の `integrity_check` とスキーマバージョン、`secrets-key` の有無（Git 認証情報があるのに鍵が無い場合は拒否）を検証し、**復元前に現行状態の自動バックアップを 1 件作成**したうえで、`portal.db` と `secrets-key` を戻し、テンプレートとスキーマを再読込します。`session-secret` は上書きしないため管理者の現在のログインは維持されます。実行中リクエストと競合し得るので、**メンテナンス時間帯に実行**してください。
+- **オフライン復元手順（portal 自体が起動しない場合）**: portal を停止し、`devhub/base:latest` helper でポータルデータ volume と各 volume を直接戻します。DB と鍵はポータルデータ volume の `/portal-data/` に、volume は `/portal-data/backups/<stamp>/volumes/<volume>.tar.gz` にあります（stamp・volume 名は実際のものに置換）。
+
+```powershell
+$STAMP = "20261216T030000Z"
+# 1. portal を停止
+wsl -d devhub -u dev -- docker stop devhub-portal
+
+# 2. portal.db と secrets-key を戻す（旧 DB は .before-restore に退避）
+wsl -d devhub -u dev -- docker run --rm --entrypoint bash -v devhub_devhub-portal-data:/portal-data devhub/base:latest -lc "set -e; cp /portal-data/portal.db /portal-data/portal.db.before-restore 2>/dev/null || true; cp /portal-data/backups/$STAMP/portal.db /portal-data/portal.db; rm -f /portal-data/portal.db-wal /portal-data/portal.db-shm; cp /portal-data/backups/$STAMP/secrets-key /portal-data/secrets-key; chmod 600 /portal-data/portal.db /portal-data/secrets-key"
+
+# 3. ユーザー volume を戻す（volume ごとに、中身を空にしてから展開）
+wsl -d devhub -u dev -- docker run --rm --entrypoint bash -v devhub_devhub-portal-data:/portal-data:ro -v devhub-home-alice:/restore-target devhub/base:latest -lc "set -e; find /restore-target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; tar xzf /portal-data/backups/$STAMP/volumes/devhub-home-alice.tar.gz -C /restore-target"
+
+# 4. portal を起動
+.\scripts\start-platform.ps1
+```
+
+バックアップに `secrets-key` が無い（Git 認証情報が 0 件の）バックアップでは 2 の `secrets-key` コピー行を省略し、現行の鍵を残してください。バックアップへ `session-secret` が含まれる場合も、オフライン復元では上書きせず現行を維持するのが安全です。volume を戻した後はユーザーの次回起動で通常の provision / configure が走ります。
+
+## 監視・ヘルスチェックと通知
+
+### ヘルスチェック `/healthz`
+
+認証不要の `GET /healthz` は後方互換の `ok` / `docker` / `templates` を維持しつつ、次を返します（`Cache-Control: no-store`、秘密情報・ユーザー名・ファイルパスは含みません）。
+
+```json
+{
+  "ok": true,
+  "docker": true,
+  "db": true,
+  "templates": ["fastapi", "nextjs", "react-vite-fastapi"],
+  "templates_ok": true,
+  "template_errors": [],
+  "schema_version": 8,
+  "disk": {"free_bytes": 123456789, "total_bytes": 987654321, "used_percent": 42.1, "warn": false},
+  "backup": {"enabled": true, "last_ok_at": "2026-12-16T03:00:00+00:00", "age_hours": 3.2, "stale": false},
+  "running_workspaces": 2,
+  "max_running_workspaces": 8,
+  "timestamp": "2026-12-16T06:12:00+00:00",
+  "uptime_seconds": 12345
+}
+```
+
+- 基本は HTTP 200（判定は `ok` フィールド）。`?strict=1` のとき `ok=false` または `disk.warn` / `backup.stale` が真なら 503 を返します。
+- `ok` は Docker ping・DB・テンプレート 1 件以上かつ検証エラーなし・ディスク取得可・空き容量クリティカル未満で決まります。バックアップの stale は警告扱いで `ok` は false にしません。Docker/DB 例外で 500 にはなりません。
+- ディスク使用量はポータルコンテナから見たバックアップ先（無ければデータ領域）のファイルシステムのみで、個々のユーザー volume や Docker イメージ領域までは含みません。
+- 管理画面の「設定」→「監視・アラート」で `disk_warn_percent`（既定 80、0〜99、0 で警告無効）、`disk_critical_free_mb`（既定 1024、0〜1048576、0 で無効）、`backup_stale_hours`（既定 36、1〜720）を変更できます。範囲外は保存時に拒否されます。
+- 60 秒周期の `_health_pass` が、ディスク逼迫で `disk_low`、バックアップ未成功/停滞で `backup_stale` を **UTC 日付ごとに 1 回だけ**監査ログへ記録します（通知イベントが有効なら Webhook へ）。バックアップ失敗は `backup_failed` として記録されます。
+- `/admin/resources` には既存のコンテナ表に加えて、ディスク使用量、バックアップ状態（`/admin/backups` へのリンク付き）、稼働数/上限、テンプレート数と検証エラー、スキーマバージョン、稼働時間のサマリを表示します。
+
+### Prometheus メトリクス `/metrics`
+
+- `.env` または環境変数に `DEVHUB_METRICS_TOKEN=<長いランダム値>` を設定したときだけ有効です。**未設定時は 404**（存在を隠す）、`Authorization: Bearer <token>` が無い・不一致は 401 を返します。公開 LAN では必ずトークンを設定し、社内の監視系からのみ取得してください。
+- 出力は Prometheus text exposition（`text/plain; version=0.0.4; charset=utf-8`）。主なメトリクス: `devhub_up`, `devhub_docker_ok`, `devhub_db_ok`, `devhub_schema_version`, `devhub_disk_used_percent`, `devhub_disk_free_bytes`, `devhub_disk_total_bytes`, `devhub_running_workspaces`, `devhub_max_running_workspaces`, `devhub_templates_total`, `devhub_template_errors`, `devhub_last_backup_timestamp_seconds`, `devhub_last_backup_ok`, `devhub_backup_age_seconds`, `devhub_uptime_seconds`, `devhub_container_cpu_percent{container="..."}`, `devhub_container_mem_used_bytes{container="..."}`, `devhub_container_mem_limit_bytes{container="..."}`, `devhub_container_pids{container="..."}`。
+
+```powershell
+curl.exe -H "Authorization: Bearer <token>" http://<Windowsホスト>:8090/metrics
+```
+
+### Webhook 通知（署名・再試行・配信履歴）
+
+管理画面「設定」の通知カードで Webhook URL・署名秘密・通知イベントを設定します。URL は `http` / `https` のみ（ホスト必須、fragment 不可、2048 文字以内、空白・制御文字不可）。秘密は `1〜512` 文字・制御文字不可で、**入力欄を空のまま保存すると既存の秘密を維持**し、「保存済みの署名秘密を削除する」チェックで削除します。GET 画面・監査ログ・アプリログ・エラー文字列に URL や秘密の値は出ません。
+
+- **配信ペイロード**: UTF-8 JSON `{"text":"...","event":"..."}`（`ensure_ascii=False`、Slack 互換の `text` キーを維持）。`event` は `idle_stop` / `start_blocked` / `probe_down` / `disk_low` / `backup_failed` / `backup_stale` / `test` のいずれか。
+- **ヘッダ**:
+  - `Content-Type: application/json; charset=utf-8`
+  - `User-Agent: DevHub-Notifier/1`
+  - `X-DevHub-Event: <event>`
+  - `X-DevHub-Delivery: <dedupe_key>`（例 `audit:123`、`probe:4:30001:...`。再試行でも同じ値）
+  - `X-DevHub-Timestamp: <Unix 秒>`（試行ごとに更新）
+  - `X-DevHub-Signature-256: sha256=<hex>`（秘密設定時のみ。未設定時は従来どおり署名ヘッダなし）
+- **署名**: `HMAC-SHA256(key = secret の UTF-8 バイト列, message = f"{timestamp}.".encode("utf-8") + 送信した body バイト列)` の hex。受信側は**受け取った raw body バイト列そのもの**で検証し、timestamp が許容範囲（例 ±5 分）内であること、`hmac.compare_digest` を使うことを推奨します。受信側検証例:
+
+```python
+import hashlib
+import hmac
+import time
+
+SECRET = "..."  # 管理画面で設定した共有秘密
+
+
+def verify_devhub(headers, body: bytes, tolerance_seconds: int = 300) -> bool:
+    try:
+        timestamp = int(headers["X-DevHub-Timestamp"])
+    except (KeyError, ValueError):
+        return False
+    if abs(time.time() - timestamp) > tolerance_seconds:
+        return False
+    expected = "sha256=" + hmac.new(
+        SECRET.encode("utf-8"),
+        f"{timestamp}.".encode("utf-8") + body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(headers.get("X-DevHub-Signature-256", ""), expected)
+```
+
+- **再試行**: 60 秒周期の `_notify_pass` が最大 10 件/パス・1 件 5 秒タイムアウトで送信します。失敗（HTTP 4xx/5xx は `http_<code>`、タイムアウトは `timeout`、接続失敗は `connection_error` などの分類文字列のみ記録）は最大 5 回まで、失敗後に 60 秒 → 300 秒 → 900 秒 → 3600 秒のバックオフで再試行し、5 回失敗で `dead` になります。成功は `sent` として再送しません。イベントを無効化するとそのイベントの `pending` 配信は削除され、30 日より古い `sent` / `dead` は定期削除されます。
+- **配信履歴・再送・テスト送信**: `/admin/notifications`（ナビ「通知」）で新しい順に最大 100 件、`?status=pending|sent|dead` フィルタ、試行回数・最終エラー・次回時刻を確認できます。`dead` / `pending` は「再送」で `attempts=0` に戻し次の 60 秒パスで送信します（監査 `retry_notification`）。設定画面の**テスト送信**は `event="test"`・本文「DevHub: Webhook テスト通知」を現在の URL/秘密で同期送信し、結果を画面に表示します（監査 `test_webhook`、配信履歴には残しません）。
+
+## プロジェクト名・スラッグ変更
+
+- ダッシュボードの各プロジェクトの「編集」から表示名を変更できます（全プロジェクト、strip 後 1〜80 文字、制御文字禁止）。
+- 追加プロジェクト（`default` 以外）はスラッグも変更できます。スラッグは `db.valid_slug`（小文字英数字とハイフン、3〜32 文字、先頭末尾は英数字）に一致し、`default` と同一ユーザーの他プロジェクトと重複不可です。
+- **スラッグ変更はコンテナが running のときのみ**実行できます（停止中は「起動中に変更してください」とエラー。表示名のみの変更は停止中でも可）。アーカイブ済みプロジェクトのスラッグ変更は不可です（先に復元）。`default` のスラッグは変更できません。
+- スラッグを変更すると `/home/dev/projects/<旧slug>` を `/home/dev/projects/<新slug>` へ移動し、DB の `slug` / `name`、`.devhub.json`、`AGENTS.md` を更新します。移動先が既に存在する場合は DB を変更せずエラー、DB 更新に失敗した場合はディレクトリを逆移動して補償します。ポート番号・プロジェクト ID・ポート割当・テンプレート・env・git リポジトリ・プローブ履歴は変わりません。
+- **注意**: 既存の OpenCode セッションは旧パスを参照したままになるため、**新しいセッションを開き直して**ください。実行中の開発サーバーは同じポートで動き続けることが多いものの、HMR 等が不調なら再起動してください。アーカイブ時の git バンドルのファイル名はアーカイブ時の slug のまま、エクスポートのファイル名は現在の slug を使います。
+- 監査ログに `rename_project` を記録します。
+
+## テスト
+
+Docker デーモン不要のユニット/統合テストが `tests/` にあります。Windows / WSL の両方で実行できます。
+
+```powershell
+# 初回のみ
+python -m pip install -r platform/requirements-dev.txt
+
+# 全テスト（pytest.ini で testpaths=tests / pythonpath=platform を設定済み）
+pytest -q
+# コンソールスクリプトが PATH に無い場合は
+python -m pytest -q
+
+# 特定ファイルだけ実行する例
+pytest -q tests/test_health.py
+```
+
+- テストは一時 DB・一時テンプレート・一時 HOME を使い、実データディレクトリや Docker を触りません。時刻・ポート・ファイル permission は差し替えまたはプラットフォーム判定で固定し、`time.sleep` に依存しません。
+- カバー範囲: DB 初期化・移行・FK・ポート割当（`test_db.py`）、認証・CSRF・セッション失効（`test_auth_sessions.py`）、テンプレート検証・管理 UI（`test_templates_repo.py`）、暗号化・Git 認証・同期スクリプト（`test_git_credentials.py`）、tar インポート検証（`test_import_validation.py`）、バックアップ純粋ロジック（`test_backups.py`）、ヘルスチェック・メトリクス（`test_health.py`）、署名付き Webhook のローカル HTTP サーバー検証（`test_notifications.py`）、プロジェクト改名（`test_project_rename.py`）、主要ルートのスモーク（`test_routes_smoke.py`）。
+- 新しいロジックは `platform/app` の純粋関数（`secrets.py`, `git_auth.py`, `backups.py`, `health.py`, `notifier.py`, `templates_repo.py` など）に切り出してテストを追加する方針です。Docker 実機が必要な確認は従来どおり WSL 上の E2E `bash scripts/smoke-test.sh` が担当します。
+- CI は `.github/workflows/tests.yml` が `push` / `pull_request` で `ubuntu-latest` + Python 3.12 を使い、`pip install -r platform/requirements-dev.txt` → `python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py` → `bash -n scripts/*.sh` → `pytest -q` を実行します（Docker サービスは不使用）。
+- ローカルでの構文チェックも同じコマンドで行えます:
+
+```powershell
+python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py
+bash -n scripts/*.sh
+```
+
 ## 運用
 
 ```bash
@@ -279,15 +498,17 @@ wsl -d devhub -u dev -- docker ps -a --filter label=devhub.managed=true
 # 手動で停止（通常はポータル/アイドル停止を使う）
 wsl -d devhub -u dev -- docker stop devhub-ws-alice
 
-# volume のバックアップ
-wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backup \
-  alpine tar czf /backup/alice.tgz -C /src .
+# ヘルスチェック（?strict=1 で異常・警告時に HTTP 503）
+curl.exe http://localhost:8090/healthz
+
+# Prometheus メトリクス（DEVHUB_METRICS_TOKEN 設定時のみ）
+curl.exe -H "Authorization: Bearer <token>" http://localhost:8090/metrics
 ```
 
 - ユーザー削除時、home volume は既定で保持されます。管理画面の「home volume も削除」で消去できます。
 - 監査ログは SQLite の `audit` テーブルに記録されます
   （`/data/portal.db`, volume `devhub_devhub-portal-data`）。
-- ポータルのバックアップは `devhub_devhub-portal-data` volume を保存してください。
+- バックアップは既定で 24 時間ごとに `/data/backups`（ポータルデータ volume 内）へ作られ、`/admin/backups` から確認・ダウンロード・復元できます。`.env` と compose ファイルは含まれないため、これらは別途管理してください。詳しくは「バックアップと復元」を参照。
 - Windows 起動時に自動起動する場合は、タスクスケジューラで
   `scripts/start-platform.ps1` と（管理者として）`scripts/devhub-network.ps1` を実行します。
   mirrored モードではファイアウォール規則は保持されるため、毎回の実行は不要です
@@ -311,7 +532,11 @@ wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backu
 - 引き継ぎでブラウザに渡す Cookie は `opencode_session_<公開ポート>` と確認した値だけです。
   ワークスペースが別の Cookie 名（例: ポータル自身の `session`）を返しても拒否します。
 - ログインは CSRF トークン必須、さらにユーザー名 + クライアントIPごとに 60秒中10回まで
-  （超過時は 1分待ってから再試行）。失敗は `audit` に残ります。
+  （超過時は 1分待ってから再試行）。失敗は `audit` に残ります。パスワード変更・管理者リセット時は `session_version` を上げて既存セッションを失効させます。
+- Git 認証情報は Fernet 暗号化して DB に保存し、暗号化鍵は `/data/secrets-key`（mode 0600）に置きます。平文は UI・監査ログ・アプリログ・コンテナ env・argv・構成指紋に出しません。鍵と DB はセットでバックアップしてください。
+- バックアップディレクトリは mode 700、各ファイルは mode 600 で、ダウンロード・復元は管理者のみです。バックアップには `secrets-key` と `portal.db` が含まれるため、取り扱いはポータルデータ volume と同等にしてください。
+- Webhook は秘密設定時に HMAC-SHA256 署名（`timestamp.body`）を付け、最大 5 回のバックオフ再試行後に `dead` とします。URL・秘密は画面・監査ログ・アプリログ・エラー文字列に記録しません。
+- `/metrics` は `DEVHUB_METRICS_TOKEN` 未設定なら 404、トークン不一致は 401 です。設定時も LAN 内の監視系以外に公開しないでください。
 - 同時起動は `MAX_RUNNING_WORKSPACES`（既定8、0で無制限。管理画面の「同時起動の上限」でも変更可）で
   強制します。上限に達すると起動だけ拒否され、起動中の一覧と経過分を画面に表示します。
   ユーザー作成・停止・削除はそのまま可能です。サイドカーはワークスペース1個として数えます。
@@ -344,6 +569,13 @@ wsl -d devhub -u dev -- docker run --rm -v devhub-home-alice:/src -v /tmp:/backu
 | OpenCode にモデルが出ない | `LLM_BASE_URL` が WSL から到達可能か、`LLM_MODEL_ID` が上流と一致するか確認 |
 | `docker compose` が `.env` 無しで失敗 | `.env.example` を `.env` にコピー |
 | ディスク不足 | `docker system df`、未使用イメージ/volume を整理。`C:\WSL\devhub\ext4.vhdx` の実サイズを確認 |
+| ログインしたのに「セッションの有効期限が切れました」と出る | パスワード変更・管理者リセット・v7 移行でセッションが失効しています。再ログインしてください |
+| Git 認証を登録したのにワークスペースで使えない | ワークスペースを起動中か確認。停止中は次回起動時に同期されます。稼働中なら保存し直すか再起動してください。`base` 再ビルド後にコンテナが再作成されたか、`gh --version` / `gh auth status` も確認 |
+| バックアップが失敗する | `/admin/backups` の error を確認。`devhub/base:latest` があるか、空き容量が 512MiB 以上か、ポータルデータ volume の mount を特定できるかを確認 |
+| バックアップから復元できない | manifest の sha256 検証に失敗していないか確認。ポータル DB の復元は stamp の完全一致が必要。Git 認証情報があるバックアップに `secrets-key` が無い場合は復元できません |
+| `/metrics` が 404 / 401 になる | 404 は `DEVHUB_METRICS_TOKEN` 未設定、401 は `Authorization: Bearer <token>` の不一致です。`.env` 変更後は portal を再起動してください |
+| テンプレートが一覧に出ない | `/healthz` の `template_errors` と `/admin/resources` の検証エラーを確認。`env` の予約名・ports の offset 0/重複などが原因です |
+| スラッグを変更できない | 追加プロジェクトかつコンテナ起動中・非アーカイブで、重複しないスラッグにしてください。default は変更不可です |
 
 ## 本番前チェックリスト
 
@@ -359,13 +591,17 @@ PoC の既定値のままでは運用しないでください。
       ポータルと `30000-30149` に到達できることを確認
 - [ ] `.wslconfig` の `firewall=false` を外し、Hyper-V ファイアウォール規則で公開範囲を絞る
 - [ ] 管理画面の「設定」でローカル LLM の URL / モデル ID を登録し、実チャットで確認
-- [ ] `devhub_devhub-portal-data` と各 home volume のバックアップ方法を決める
+- [ ] `/admin/backups` で自動バックアップの有効・間隔・保持数と空き容量を確認し、一度手動実行して成功を確認
+- [ ] バックアップの外部保管（`/admin/backups` からダウンロード、またはホストの別場所へコピー）を決め、
+      `secrets-key` と `portal.db` をセットで保管する
+- [ ] 必要なら `.env` で `DEVHUB_METRICS_TOKEN` を設定し、監視から `/metrics` を取得
+- [ ] Webhook を使う場合は URL と署名秘密を設定し、テスト送信と受信側の署名検証を確認
 - [ ] 必要なら TLS（Caddy 等）と社内 DNS を導入
 
 ## 未対応 / 次に決めること
 
 - 長文コンテキスト（131072 tokens）での実運用確認
 - CI / レジストリ（GitHub Actions + GHCR / GitLab / ACR / セルフホスト）
-- Git/PR 認証（個人 PAT / SSH キーの配布方法）
 - TLS（Caddy 内部 CA 等）と社内 DNS
-- 監視・バックアップ
+- バックアップの外部ストレージへの自動転送（現状は管理画面ダウンロードまたは手動コピー）
+- Docker イメージ領域や各 volume を含むディスク使用量の計測（現状はポータルデータ領域のファイルシステムのみ）

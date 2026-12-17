@@ -1,0 +1,257 @@
+"""Basic authenticated route smoke tests (plan 16)."""
+
+from __future__ import annotations
+
+import json
+
+from app import db, templates_repo
+
+from conftest import current_csrf, login_ok
+
+
+def test_login_dashboard_and_workspace_status(cfg, client, fake_manager):
+    login_ok(client)
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "DevHub" in page.text
+    assert "プロジェクトを追加" in page.text
+
+    status = client.get("/workspace/status")
+    assert status.status_code == 200
+    payload = status.json()
+    assert payload["state"] == "stopped"
+    assert payload["projects"][0]["slug"] == "default"
+
+    fake_manager.status_value = "running"
+    status = client.get("/workspace/status")
+    assert status.status_code == 200
+    assert status.json()["state"] == "running"
+
+
+def test_project_create_and_env_mask(cfg, client, fake_manager):
+    login_ok(client)
+    token = current_csrf(client, "/")
+
+    created = client.post(
+        "/projects",
+        data={
+            "csrf": token,
+            "name": "会計アプリ",
+            "slug": "kakeibo",
+            "template_id": "react-vite-fastapi",
+        },
+        follow_redirects=False,
+    )
+    assert created.status_code == 303
+    uid = db.get_user_by_name("admin")["id"]
+    with db.connect() as conn:
+        project = conn.execute(
+            "SELECT * FROM projects WHERE user_id = ? AND slug = 'kakeibo'", (uid,)
+        ).fetchone()
+    assert project is not None
+    assert project["name"] == "会計アプリ"
+
+    dashboard = client.get("/")
+    assert dashboard.status_code == 200
+    assert "会計アプリ" in dashboard.text
+    assert "kakeibo" in dashboard.text
+
+    env_page = client.get(f"/projects/{project['id']}/env")
+    assert env_page.status_code == 200
+    token = current_csrf(client, f"/projects/{project['id']}/env")
+
+    secret_value = "super-secret-env-value-123"
+    saved = client.post(
+        f"/projects/{project['id']}/env",
+        data={"csrf": token, "key": "weather_api_key", "value": secret_value},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303
+    page = client.get(f"/projects/{project['id']}/env")
+    assert page.status_code == 200
+    assert "WEATHER_API_KEY" in page.text
+    assert secret_value not in page.text
+    assert "••••" in page.text
+    assert db.project_env_map(db.get_user_by_name("admin")["id"]) == {
+        "WEATHER_API_KEY": secret_value
+    }
+
+    # Reserved / invalid env key shows an error without echoing the value.
+    rejected = client.post(
+        f"/projects/{project['id']}/env",
+        data={"csrf": token, "key": "LLM_API_KEY", "value": secret_value},
+        follow_redirects=False,
+    )
+    assert rejected.status_code == 200
+    assert "環境変数を保存できません" in rejected.text
+    assert secret_value not in rejected.text
+
+    # Deleting env removes the row.
+    deleted = client.post(
+        f"/projects/{project['id']}/env/delete",
+        data={"csrf": token, "key": "WEATHER_API_KEY"},
+        follow_redirects=False,
+    )
+    assert deleted.status_code == 303
+    assert db.list_project_env(project["id"]) == []
+
+
+def test_account_pages_render(cfg, client):
+    login_ok(client)
+    for path in ("/account", "/account/git"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+    account = client.get("/account")
+    assert "admin" in account.text
+    git_page = client.get("/account/git")
+    assert "Personal Access Token" in git_page.text
+    assert "まだ登録されていません" in git_page.text
+
+
+def test_admin_pages_render(cfg, client):
+    login_ok(client)
+    redirect = client.get("/admin", follow_redirects=False)
+    assert redirect.status_code == 303
+    assert redirect.headers["location"] == "/admin/users"
+
+    for path in (
+        "/admin/users",
+        "/admin/settings",
+        "/admin/templates",
+        "/admin/audit",
+        "/admin/resources",
+        "/admin/backups",
+        "/admin/notifications",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, (path, response.text[:400])
+
+    # Every built-in template edit form renders.
+    templates_map = client.app.state.templates_map
+    for template_id in templates_map:
+        response = client.get(f"/admin/templates?editing={template_id}")
+        assert response.status_code == 200, template_id
+        assert template_id in response.text
+
+    # Unknown edit id does not crash the page.
+    assert client.get("/admin/templates?editing=does-not-exist").status_code == 200
+
+    # Notifications status filters are all accepted.
+    for status_filter in ("pending", "sent", "dead", "weird"):
+        assert client.get(f"/admin/notifications?status={status_filter}").status_code == 200
+
+
+def test_admin_settings_monitoring_range_error_and_secret_hidden(cfg, client):
+    login_ok(client)
+    token = current_csrf(client, "/admin/settings")
+
+    bad = client.post(
+        "/admin/settings",
+        data={
+            "csrf": token,
+            "disk_warn_percent": "100",
+            "disk_critical_free_mb": "1024",
+            "backup_stale_hours": "36",
+        },
+        follow_redirects=False,
+    )
+    assert bad.status_code == 200
+    assert "監視設定を保存できませんでした" in bad.text
+    assert db.get_settings()["disk_warn_percent"] == "80"
+
+    bad_critical = client.post(
+        "/admin/settings",
+        data={
+            "csrf": token,
+            "disk_warn_percent": "80",
+            "disk_critical_free_mb": "-1",
+            "backup_stale_hours": "36",
+        },
+        follow_redirects=False,
+    )
+    assert bad_critical.status_code == 200
+    assert "監視設定を保存できませんでした" in bad_critical.text
+    assert db.get_settings()["disk_critical_free_mb"] == "1024"
+
+    secret = "settings-secret-should-not-render"
+    saved = client.post(
+        "/admin/settings",
+        data={
+            "csrf": token,
+            "disk_warn_percent": "75",
+            "disk_critical_free_mb": "2048",
+            "backup_stale_hours": "48",
+            "notify_webhook_secret": secret,
+        },
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303
+    page = client.get("/admin/settings")
+    assert page.status_code == 200
+    assert secret not in page.text
+    assert "設定済み" in page.text
+    settings = db.get_settings()
+    assert settings["disk_warn_percent"] == "75"
+    assert settings["disk_critical_free_mb"] == "2048"
+    assert settings["backup_stale_hours"] == "48"
+    assert settings["notify_webhook_secret"] == secret
+
+
+def test_dashboard_with_running_workspace_and_projects(cfg, client, fake_manager):
+    login_ok(client)
+    uid = db.get_user_by_name("admin")["id"]
+    db.create_project(uid, "sub-app", "サブアプリ", "react-vite-fastapi", port_count=2)
+    fake_manager.status_value = "running"
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "サブアプリ" in page.text
+    assert "sub-app" in page.text
+    # Running workspace shows OpenCode link and stop/restart controls.
+    assert "OpenCode を開く" in page.text
+    assert "/workspace/stop" in page.text
+
+
+def test_project_ownership_and_unknown_template(cfg, client_factory):
+    from conftest import create_user
+
+    create_user("othersmoke", "user-password-123")
+    admin_client = client_factory()
+    login_ok(admin_client)
+    token = current_csrf(admin_client, "/")
+    # Unknown template is rejected with 400.
+    response = admin_client.post(
+        "/projects",
+        data={
+            "csrf": token,
+            "name": "Bad",
+            "slug": "bad-tpl",
+            "template_id": "no-such-template",
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 400
+
+    # Another user cannot read or modify the admin's project.
+    other_client = client_factory()
+    login_ok(other_client, "othersmoke", "user-password-123")
+    uid = db.get_user_by_name("admin")["id"]
+    project = db.get_default_project(uid)
+    assert project is not None
+    assert other_client.get(f"/projects/{project['id']}/env").status_code == 404
+    other_token = current_csrf(other_client, "/")
+    denied = other_client.post(
+        f"/projects/{project['id']}/env",
+        data={"csrf": other_token, "key": "OK_KEY", "value": "x"},
+        follow_redirects=False,
+    )
+    assert denied.status_code == 404
+    assert db.list_project_env(project["id"]) == []
+
+    # Invalid project slug returns the user-facing error page.
+    invalid = admin_client.post(
+        "/projects",
+        data={"csrf": token, "name": "Bad", "slug": "Bad_Slug", "template_id": "nextjs"},
+        follow_redirects=False,
+    )
+    assert invalid.status_code == 200
+    assert "プロジェクト名が不正です" in invalid.text

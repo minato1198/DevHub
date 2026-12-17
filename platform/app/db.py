@@ -20,7 +20,11 @@ from .config import settings as cfg
 #     Also the git status cache and bundle_path columns (spec 03).
 # v4: templates table (DB specs override same-id files on disk, spec 08),
 #     per-project schedule columns (spec 05) and per-user limit columns (spec 07).
-SCHEMA_VERSION = 4
+# v5: git_credentials table for user-scoped encrypted Git credentials (plan 09).
+# v6: backup_runs table and backup settings (plan 10).
+# v7: users.session_version for session invalidation (plan 13).
+# v8: notify_deliveries table for signed/retried webhooks (plan 14).
+SCHEMA_VERSION = 8
 
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 
@@ -46,6 +50,7 @@ CREATE TABLE IF NOT EXISTS users (
     mem_limit TEXT,                    -- spec 07: NULL = global default
     cpus REAL,
     pids INTEGER,
+    session_version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS projects (
@@ -74,8 +79,6 @@ CREATE TABLE IF NOT EXISTS projects (
     auto_start        TEXT,                  -- "HH:MM" JST daily, NULL: off (spec 05)
     UNIQUE(user_id, slug)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS projects_active_port
-    ON projects(port_start) WHERE archived_at IS NULL;
 CREATE TABLE IF NOT EXISTS preview_probes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id  INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -130,6 +133,45 @@ CREATE TABLE IF NOT EXISTS templates (
     spec       TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS git_credentials (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    host        TEXT    NOT NULL,
+    kind        TEXT    NOT NULL CHECK(kind IN ('pat', 'ssh')),
+    username    TEXT    NOT NULL DEFAULT '',
+    label       TEXT    NOT NULL DEFAULT '',
+    secret_enc  TEXT    NOT NULL,
+    public_key  TEXT    NOT NULL DEFAULT '',
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL,
+    UNIQUE(user_id, host, kind)
+);
+CREATE TABLE IF NOT EXISTS backup_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    stamp       TEXT    NOT NULL UNIQUE,
+    started_at  TEXT    NOT NULL,
+    finished_at TEXT,
+    status      TEXT    NOT NULL,          -- running | ok | failed
+    trigger     TEXT    NOT NULL,          -- scheduled | manual
+    size_bytes  INTEGER,
+    error       TEXT    NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS backup_runs_status_finished
+    ON backup_runs(status, finished_at);
+CREATE TABLE IF NOT EXISTS notify_deliveries (
+    dedupe_key      TEXT PRIMARY KEY,
+    event           TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK(status IN ('pending', 'sent', 'dead')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    last_attempt_at TEXT,
+    sent_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS notify_deliveries_due
+    ON notify_deliveries(status, next_attempt_at);
 """
 
 DEFAULT_SETTINGS = {
@@ -148,10 +190,17 @@ DEFAULT_SETTINGS = {
     "llm_vision": cfg.LLM_VISION,
     "llm_local_only": cfg.LLM_LOCAL_ONLY,
     "notify_webhook_url": "",
+    "notify_webhook_secret": "",
     "notify_events": "idle_stop,start_blocked,probe_down",
     "workspace_memory": cfg.WORKSPACE_MEMORY,
     "workspace_cpus": str(cfg.WORKSPACE_CPUS),
     "workspace_pids": str(cfg.WORKSPACE_PIDS),
+    "backup_enabled": "true",
+    "backup_interval_hours": "24",
+    "backup_keep": "7",
+    "disk_warn_percent": "80",
+    "disk_critical_free_mb": "1024",
+    "backup_stale_hours": "36",
 }
 
 
@@ -175,6 +224,19 @@ def init() -> None:
         _migrate_git_columns(conn)
         _migrate_schedule_columns(conn)
         _migrate_user_limit_columns(conn)
+        _migrate_session_version(conn)
+        # Created after migrations: old v2 databases lack projects.archived_at
+        # until _migrate_shared_container adds it.
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS projects_active_port
+               ON projects(port_start) WHERE archived_at IS NULL"""
+        )
+        conn.execute(
+            "UPDATE backup_runs SET status = 'failed', finished_at = ?, error = 'interrupted' "
+            "WHERE status = 'running'",
+            (now_iso(),),
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -232,10 +294,15 @@ def _migrate_shared_container(conn: sqlite3.Connection) -> None:
     out the rest. Idempotent — it runs only while the columns are NOT NULL.
     """
     columns = conn.execute("PRAGMA table_info(projects)").fetchall()
-    if not columns or not any(c[1] == "container_name" and c[3] for c in columns):
+    if not columns:
         return
-    # Early v2 drafts had no archived_at column; treat them as unarchived.
-    archived_col = "archived_at" if any(c[1] == "archived_at" for c in columns) else "NULL"
+    # Early v2 drafts had no archived_at column; add it (all rows unarchived).
+    if not any(c[1] == "archived_at" for c in columns):
+        conn.execute("ALTER TABLE projects ADD COLUMN archived_at TEXT")
+        columns = conn.execute("PRAGMA table_info(projects)").fetchall()
+    if not any(c[1] == "container_name" and c[3] for c in columns):
+        return
+    archived_col = "archived_at"
     conn.execute("BEGIN")
     conn.execute(
         """CREATE TABLE projects_v3 (
@@ -321,6 +388,15 @@ def _migrate_user_limit_columns(conn: sqlite3.Connection) -> None:
     ):
         if column not in existing:
             conn.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
+
+
+def _migrate_session_version(conn: sqlite3.Connection) -> None:
+    """v7 (plan 13): per-user session version for invalidating old cookies."""
+    existing = {c[1] for c in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "session_version" not in existing:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 def bootstrap() -> str | None:
@@ -432,13 +508,26 @@ def create_user(
         return user_id
 
 
-def update_password(user_id: int, password: str) -> None:
+def update_password(user_id: int, password: str) -> int | None:
+    """Update the hash and bump session_version atomically. Returns the new version."""
     with connect() as conn:
-        conn.execute(
-            "UPDATE users SET password_hash = ? WHERE id = ?",
+        cursor = conn.execute(
+            "UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?",
             (auth.hash_password(password), user_id),
         )
-        _audit(conn, "admin", "reset_password", str(user_id))
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT session_version FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        return int(row["session_version"]) if row else None
+
+
+def update_display_name(user_id: int, display_name: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "UPDATE users SET display_name = ? WHERE id = ?", (display_name, user_id)
+        )
 
 
 def delete_user(user_id: int) -> None:
@@ -552,6 +641,41 @@ def _insert_project(
 
 def valid_slug(slug: str) -> bool:
     return bool(SLUG_RE.match(slug))
+
+
+def slug_in_use(user_id: int, slug: str, exclude_project_id: int | None = None) -> bool:
+    with connect() as conn:
+        if exclude_project_id is None:
+            row = conn.execute(
+                "SELECT 1 FROM projects WHERE user_id = ? AND slug = ?",
+                (user_id, slug),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT 1 FROM projects WHERE user_id = ? AND slug = ? AND id != ?",
+                (user_id, slug, exclude_project_id),
+            ).fetchone()
+    return row is not None
+
+
+def rename_project(project_id: int, name: str, slug: str) -> sqlite3.Row:
+    """Update a project's display name and slug (plan 15)."""
+    if not valid_slug(slug):
+        raise ValueError("invalid project slug")
+    with connect() as conn:
+        project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if project is None:
+            raise ValueError("unknown project")
+        if project["slug"] == "default":
+            if slug != "default":
+                raise ValueError("the default slug cannot be changed")
+        elif slug == "default":
+            raise ValueError("the default slug cannot be changed")
+        conn.execute(
+            "UPDATE projects SET name = ?, slug = ? WHERE id = ?",
+            (name, slug, project_id),
+        )
+        return conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
 
 
 def create_project(
@@ -981,12 +1105,18 @@ def save_settings(values: dict[str, str]) -> None:
 TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}$")
 
 
+def list_template_spec_rows() -> list[sqlite3.Row]:
+    """Raw template override rows (id, spec, updated_at) for validation."""
+    with connect() as conn:
+        return conn.execute(
+            "SELECT id, spec, updated_at FROM templates ORDER BY id"
+        ).fetchall()
+
+
 def list_template_specs() -> dict[str, dict]:
     """template_id -> parsed spec. A corrupt row is skipped, like a bad file."""
-    with connect() as conn:
-        rows = conn.execute("SELECT id, spec, updated_at FROM templates ORDER BY id").fetchall()
     out: dict[str, dict] = {}
-    for row in rows:
+    for row in list_template_spec_rows():
         try:
             spec = json.loads(row["spec"])
         except json.JSONDecodeError:
@@ -1004,13 +1134,11 @@ def upsert_template_spec(template_id: str, spec: dict) -> None:
                ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, updated_at = excluded.updated_at""",
             (template_id, json.dumps(spec, ensure_ascii=False), now_iso()),
         )
-        _audit(conn, "admin", "save_template", template_id)
 
 
 def delete_template_spec(template_id: str) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM templates WHERE id = ?", (template_id,))
-        _audit(conn, "admin", "delete_template", template_id)
 
 
 def template_usage(template_id: str) -> int:
@@ -1102,6 +1230,275 @@ def mark_notified(key: str) -> None:
             "INSERT INTO notify_sent(key, sent_at) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
             (key, now_iso()),
         )
+
+
+def record_notify_success(dedupe_key: str, now: str | None = None) -> None:
+    now = now or now_iso()
+    with connect() as conn:
+        conn.execute(
+            """UPDATE notify_deliveries
+               SET status = 'sent', attempts = attempts + 1, sent_at = ?,
+                   next_attempt_at = NULL, last_attempt_at = ?, last_error = ''
+               WHERE dedupe_key = ?""",
+            (now, now, dedupe_key),
+        )
+
+
+def ensure_notify_delivery(
+    dedupe_key: str, event: str, text: str, now: str | None = None
+) -> None:
+    now = now or now_iso()
+    with connect() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO notify_deliveries
+                 (dedupe_key, event, text, status, attempts, next_attempt_at, created_at)
+               VALUES(?, ?, ?, 'pending', 0, ?, ?)""",
+            (dedupe_key, event, text, now, now),
+        )
+
+
+def get_notify_delivery(dedupe_key: str) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM notify_deliveries WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchone()
+
+
+def list_notify_deliveries(
+    limit: int = 100, status: str | None = None
+) -> list[sqlite3.Row]:
+    with connect() as conn:
+        if status:
+            return conn.execute(
+                "SELECT * FROM notify_deliveries WHERE status = ? "
+                "ORDER BY created_at DESC, dedupe_key DESC LIMIT ?",
+                (status, limit),
+            ).fetchall()
+        return conn.execute(
+            "SELECT * FROM notify_deliveries ORDER BY created_at DESC, dedupe_key DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
+def due_notify_deliveries(now: str | None = None, limit: int = 10) -> list[sqlite3.Row]:
+    now = now or now_iso()
+    with connect() as conn:
+        return conn.execute(
+            """SELECT * FROM notify_deliveries
+               WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+               ORDER BY next_attempt_at, created_at LIMIT ?""",
+            (now, limit),
+        ).fetchall()
+
+
+def record_notify_failure(
+    dedupe_key: str,
+    error: str,
+    now: str | None = None,
+    max_attempts: int = 5,
+    backoff: tuple[int, ...] = (60, 300, 900, 3600),
+) -> None:
+    now = now or now_iso()
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT attempts, status FROM notify_deliveries WHERE dedupe_key = ?",
+            (dedupe_key,),
+        ).fetchone()
+        if row is None or row["status"] != "pending":
+            # Sent/dead rows must never be resurrected by a late failure.
+            return
+        attempts = int(row["attempts"]) + 1
+        if attempts >= max_attempts:
+            conn.execute(
+                """UPDATE notify_deliveries
+                   SET status = 'dead', attempts = ?, next_attempt_at = NULL,
+                       last_attempt_at = ?, last_error = ?
+                   WHERE dedupe_key = ? AND status = 'pending'""",
+                (attempts, now, error[:200], dedupe_key),
+            )
+            return
+        delay = backoff[min(attempts - 1, len(backoff) - 1)]
+        try:
+            base = datetime.fromisoformat(now)
+            if base.tzinfo is None:
+                base = base.replace(tzinfo=timezone.utc)
+        except ValueError:
+            base = datetime.now(timezone.utc)
+        next_at = (base + timedelta(seconds=delay)).replace(microsecond=0).isoformat()
+        conn.execute(
+            """UPDATE notify_deliveries
+               SET status = 'pending', attempts = ?, next_attempt_at = ?,
+                   last_attempt_at = ?, last_error = ?
+               WHERE dedupe_key = ? AND status = 'pending'""",
+            (attempts, next_at, now, error[:200], dedupe_key),
+        )
+
+
+def retry_notify_delivery(dedupe_key: str, now: str | None = None) -> bool:
+    now = now or now_iso()
+    with connect() as conn:
+        cursor = conn.execute(
+            """UPDATE notify_deliveries
+               SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error = ''
+               WHERE dedupe_key = ? AND status IN ('pending', 'dead')""",
+            (now, dedupe_key),
+        )
+        return cursor.rowcount > 0
+
+
+def delete_notify_deliveries_by_event(event: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "DELETE FROM notify_deliveries WHERE event = ? AND status = 'pending'",
+            (event,),
+        )
+
+
+def prune_notify_deliveries(days: int = 30) -> int:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with connect() as conn:
+        return conn.execute(
+            "DELETE FROM notify_deliveries WHERE status IN ('sent', 'dead') AND created_at < ?",
+            (cutoff,),
+        ).rowcount
+
+
+# ------------------------------------------------------------- git credentials
+
+
+def list_git_credentials(user_id: int) -> list[sqlite3.Row]:
+    """Credentials for the account UI — never includes secret_enc."""
+    with connect() as conn:
+        return conn.execute(
+            """SELECT id, user_id, host, kind, username, label, public_key,
+                      created_at, updated_at
+               FROM git_credentials WHERE user_id = ? ORDER BY host, kind""",
+            (user_id,),
+        ).fetchall()
+
+
+def list_git_credentials_for_sync(user_id: int) -> list[sqlite3.Row]:
+    """Full rows including secret_enc; portal-internal sync only."""
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM git_credentials WHERE user_id = ? ORDER BY id",
+            (user_id,),
+        ).fetchall()
+
+
+def get_git_credential(user_id: int, credential_id: int) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            """SELECT id, user_id, host, kind, username, label, public_key,
+                      created_at, updated_at
+               FROM git_credentials WHERE user_id = ? AND id = ?""",
+            (user_id, credential_id),
+        ).fetchone()
+
+
+def get_git_credential_secret(user_id: int, credential_id: int) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM git_credentials WHERE user_id = ? AND id = ?",
+            (user_id, credential_id),
+        ).fetchone()
+
+
+def git_credential_count(user_id: int) -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM git_credentials WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return int(row["n"])
+
+
+def upsert_git_credential(
+    user_id: int,
+    host: str,
+    kind: str,
+    username: str,
+    label: str,
+    secret_enc: str,
+    public_key: str,
+) -> int:
+    now = now_iso()
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO git_credentials
+                 (user_id, host, kind, username, label, secret_enc, public_key, created_at, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(user_id, host, kind) DO UPDATE SET
+                 username = excluded.username,
+                 label = excluded.label,
+                 secret_enc = excluded.secret_enc,
+                 public_key = excluded.public_key,
+                 updated_at = excluded.updated_at""",
+            (user_id, host, kind, username, label, secret_enc, public_key, now, now),
+        )
+        row = conn.execute(
+            "SELECT id FROM git_credentials WHERE user_id = ? AND host = ? AND kind = ?",
+            (user_id, host, kind),
+        ).fetchone()
+        return int(row["id"])
+
+
+def delete_git_credential(user_id: int, credential_id: int) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            "DELETE FROM git_credentials WHERE user_id = ? AND id = ?",
+            (user_id, credential_id),
+        )
+        return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------- backup runs
+
+
+def start_backup_run(stamp: str, trigger: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO backup_runs(stamp, started_at, status, trigger)
+               VALUES(?, ?, 'running', ?)""",
+            (stamp, now_iso(), trigger),
+        )
+
+
+def finish_backup_run(
+    stamp: str, ok: bool, size_bytes: int | None = None, error: str = ""
+) -> None:
+    with connect() as conn:
+        conn.execute(
+            """UPDATE backup_runs
+               SET status = ?, finished_at = ?, size_bytes = ?, error = ?
+               WHERE stamp = ?""",
+            ("ok" if ok else "failed", now_iso(), size_bytes, error[:500], stamp),
+        )
+
+
+def list_backup_runs(limit: int = 50) -> list[sqlite3.Row]:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM backup_runs ORDER BY stamp DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def latest_backup_run() -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM backup_runs ORDER BY stamp DESC LIMIT 1"
+        ).fetchone()
+
+
+def last_successful_backup() -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM backup_runs WHERE status = 'ok' ORDER BY stamp DESC LIMIT 1"
+        ).fetchone()
+
+
+def delete_backup_run(stamp: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM backup_runs WHERE stamp = ?", (stamp,))
 
 
 def probe_flaps(since_seconds: int = 150) -> list[tuple[int, int, str]]:

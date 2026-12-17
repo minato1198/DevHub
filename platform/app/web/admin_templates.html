@@ -13,7 +13,7 @@
   <div class="table-wrap">
     <table>
       <thead>
-        <tr><th>id</th><th>名前</th><th>ports</th><th>必要ポート数</th><th>使用プロジェクト</th><th>出所</th><th>更新</th><th></th></tr>
+        <tr><th>id</th><th>名前</th><th>ports</th><th>必要ポート数</th><th>env</th><th>sidecars</th><th>使用プロジェクト</th><th>出所</th><th>更新</th><th></th></tr>
       </thead>
       <tbody>
         {% for t in template_rows %}
@@ -26,6 +26,8 @@
             {%- endfor -%}
           </td>
           <td>{{ t.span }}</td>
+          <td class="small muted">{{ t.env_count }} キー</td>
+          <td class="small muted">{{ t.sidecar_count }} 個</td>
           <td>{{ t.usage }}</td>
           <td class="small">
             {% if t.in_db %}<span class="tag">DB</span>{% endif %}
@@ -91,8 +93,12 @@
         {% endfor %}
       </tbody>
     </table>
+    <label>env (JSON object・任意・メインコンテナの追加環境変数)
+      <textarea name="env_json" rows="4" placeholder='{"NODE_ENV": "development"}'>{% if env_raw is defined %}{{ env_raw }}{% elif env_text %}{{ env_text }}{% elif editing and editing.env %}{{ editing.env | tojson(indent=2) }}{% endif %}</textarea>
+    </label>
+    <p class="hint">メインコンテナの追加環境変数(JSON object)。<code>LLM_*</code> / <code>DEVHUB_*</code> / <code>OPENCODE_*</code> と <code>PATH</code> 等は予約。プロジェクト env が同名キーを上書きします。値は一覧・監査ログには表示されません。</p>
     <label>sidecars (JSON 配列・任意)
-      <textarea name="sidecars_json" rows="4" placeholder='[{"name":"db","image":"postgres:16","env":{"POSTGRES_PASSWORD":"..."}}]'>{{ sidecars_raw if sidecars_raw else (editing.sidecars | tojson if editing and editing.sidecars else '') }}</textarea>
+      <textarea name="sidecars_json" rows="4" placeholder='[{"name":"db","image":"postgres:16","env":{"POSTGRES_PASSWORD":"..."}}]'>{% if sidecars_raw is defined %}{{ sidecars_raw }}{% elif editing and editing.sidecars %}{{ editing.sidecars | tojson(indent=2) }}{% endif %}</textarea>
     </label>
     <p class="hint">新しいイメージを使う場合は host 側でビルドが必要です:
       <code>docker build -t &lt;image&gt; templates/&lt;id&gt;</code> → <code>scripts/build-images.sh</code> に追記。</p>

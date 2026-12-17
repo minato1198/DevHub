@@ -96,6 +96,66 @@ def project_env_keys(project_dir: Path) -> list[str]:
     return [k for k in keys if isinstance(k, str)]
 
 
+def git_auth_lines() -> str:
+    """Describe portal-managed Git auth without ever reading secret files."""
+    home = Path(os.environ.get("HOME", "/home/dev"))
+    state_path = home / ".config" / "devhub" / "git" / "state.json"
+    creds: list[tuple[str, str]] = []
+    gh_hosts: list[str] = []
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for item in state.get("credentials") or []:
+            host = str(item.get("host") or "")
+            kind = str(item.get("kind") or "")
+            if host and kind in {"pat", "ssh"}:
+                creds.append((host, kind))
+        gh_hosts = [str(h) for h in state.get("gh_hosts") or [] if h]
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pass
+    env_hosts = env("DEVHUB_GIT_HOSTS")
+    if env_hosts:
+        for item in env_hosts.split(","):
+            host = item.strip()
+            if host:
+                creds.append((host, "env"))
+    if not creds and not gh_hosts:
+        return ""
+    # De-duplicate while keeping order.
+    seen: set[tuple[str, str]] = set()
+    unique = []
+    for host, kind in creds:
+        if (host, kind) not in seen:
+            seen.add((host, kind))
+            unique.append((host, kind))
+    hosts_text = "・".join(
+        f"{host} ({'HTTPS' if kind == 'pat' else ('SSH' if kind == 'ssh' else '環境変数')})"
+        for host, kind in unique
+    )
+    lines = ["", "## Git 認証", ""]
+    if hosts_text:
+        lines.append(
+            f"- ユーザーが登録した Git 認証情報が設定済み: {hosts_text}。"
+            " HTTPS は git credential helper、SSH は `~/.ssh/config` で設定済みなので、"
+            "`git clone` / `git fetch` / `git pull` / `git push` は通常手順でよい。"
+        )
+    github_available = any(
+        h == "github.com" or h.endswith(".github.com") for h in gh_hosts
+    ) or any(host == "github.com" for host, _ in unique)
+    if github_available:
+        lines.append(
+            "- GitHub では `gh` CLI が利用できる(`gh auth status` で確認)。"
+            "PR の作成は `gh pr create` を使う。"
+        )
+    lines.extend(
+        [
+            "- `~/.config/git/devhub-credentials`・`~/.ssh/devhub_*`・`~/.config/gh/hosts.yml` は秘密情報を含む。"
+            "`cat`・ログ出力・コミット・画面への貼り付けをしない。",
+            "- `git push` と PR 作成(`gh pr create`)は、ユーザーが明示的に依頼したときだけ行う。",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 def devhub_block(workspace: Path) -> str:
     container = env("DEVHUB_CONTAINER", "devhub-workspace")
     host = env("DEVHUB_PUBLIC_HOST", "localhost")
@@ -162,7 +222,7 @@ def devhub_block(workspace: Path) -> str:
 - コミットメッセージは日本語でよい。1行目は命令形で要約し、必要なら空行を挟んで本文を書く。
 - `git push`、`commit --amend`、`reset --hard`、`rebase` など履歴を書き換える操作は、ユーザーが明示的に頼んだときだけ。
 - `.env`、パスワード、APIキーをコミットしない。秘密がファイルに現れたら `.gitignore` に追加してから作業する。
-{DEVHUB_END}
+{git_auth_lines()}{DEVHUB_END}
 """
 
 

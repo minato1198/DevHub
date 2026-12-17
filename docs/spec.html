@@ -678,20 +678,26 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
 
 <section id="s8">
   <h2><span class="n">8</span>データベース</h2>
-  <p>SQLite (<code>/data/portal.db</code>、WAL)。portal だけが書く。</p>
+  <p>SQLite (<code>/data/portal.db</code>、WAL)。portal だけが書く。現在のスキーマは <code>PRAGMA user_version = 8</code> (v4 → v5 <code>git_credentials</code> → v6 <code>backup_runs</code> → v7 <code>users.session_version</code> → v8 <code>notify_deliveries</code>)。<code>db.init()</code> は起動ごとに冪等に実行される。</p>
   <div class="tw">
     <table>
     <thead><tr><th>テーブル</th><th>列</th></tr></thead>
     <tbody>
-      <tr><td><code>users</code></td><td><code>id</code>, <code>username</code> UNIQUE, <code>display_name</code>, <code>password_hash</code> (scrypt), <code>is_admin</code>, <code>slot</code> UNIQUE, <code>template_id</code>, <code>created_at</code></td></tr>
-      <tr><td><code>workspaces</code></td><td><code>id</code>, <code>user_id</code> UNIQUE → users ON DELETE CASCADE, <code>template_id</code>, <code>container_name</code> UNIQUE, <code>network</code> UNIQUE, <code>volume</code> UNIQUE, <code>base_port</code> UNIQUE, <code>opencode_password</code>, <code>status</code> (<code>stopped</code> / <code>running</code> / <code>starting</code> / <code>missing</code> / <code>unknown</code>), <code>last_active</code>, <code>created_at</code></td></tr>
-      <tr><td><code>settings</code></td><td><code>key</code> PRIMARY KEY, <code>value</code> — <code>public_host</code>, <code>idle_minutes</code>, <code>max_running_workspaces</code>, <code>llm_*</code> (11 項目)</td></tr>
-      <tr><td><code>audit</code></td><td><code>id</code>, <code>created_at</code> (UTC ISO), <code>actor</code>, <code>action</code>, <code>detail</code></td></tr>
+      <tr><td><code>users</code></td><td><code>id</code>, <code>username</code> UNIQUE, <code>display_name</code>, <code>password_hash</code> (scrypt), <code>is_admin</code>, <code>slot</code> UNIQUE, <code>template_id</code>, <code>mem_limit</code>, <code>cpus</code>, <code>pids</code>, <code>session_version</code>, <code>created_at</code></td></tr>
+      <tr><td><code>projects</code></td><td><code>id</code>, <code>user_id</code> → users ON DELETE CASCADE, <code>slug</code>, <code>name</code>, <code>template_id</code>, <code>container_name</code> (default のみ), <code>network</code>, <code>volume</code>, <code>base_port</code>, <code>port_start</code>, <code>port_count</code>, <code>opencode_password</code>, <code>status</code>, <code>last_active</code>, <code>archived_at</code>, <code>idle_minutes</code>, <code>auto_start</code>, <code>git_branch</code> / <code>git_hash</code> / <code>git_committed_at</code> / <code>git_dirty</code>, <code>bundle_path</code>, <code>created_at</code>、UNIQUE(<code>user_id</code>, <code>slug</code>)</td></tr>
+      <tr><td><code>settings</code></td><td><code>key</code> PRIMARY KEY, <code>value</code> — <code>public_host</code>, <code>idle_minutes</code>, <code>max_running_workspaces</code>, <code>workspace_memory/cpus/pids</code>, <code>llm_*</code> (11 項目), <code>notify_webhook_url</code>, <code>notify_webhook_secret</code>, <code>notify_events</code>, <code>backup_enabled</code>, <code>backup_interval_hours</code>, <code>backup_keep</code>, <code>disk_warn_percent</code>, <code>disk_critical_free_mb</code>, <code>backup_stale_hours</code></td></tr>
+      <tr><td><code>git_credentials</code></td><td><code>id</code>, <code>user_id</code> → users ON DELETE CASCADE, <code>host</code>, <code>kind</code> (<code>pat</code> / <code>ssh</code>), <code>username</code>, <code>label</code>, <code>secret_enc</code> (Fernet 暗号文), <code>public_key</code>, <code>created_at</code>, <code>updated_at</code>、UNIQUE(<code>user_id</code>, <code>host</code>, <code>kind</code>)</td></tr>
+      <tr><td><code>backup_runs</code></td><td><code>id</code>, <code>stamp</code> UNIQUE (UTC <code>YYYYMMDDTHHMMSSZ</code>), <code>started_at</code>, <code>finished_at</code>, <code>status</code> (<code>running</code> / <code>ok</code> / <code>failed</code>), <code>trigger</code> (<code>scheduled</code> / <code>manual</code>), <code>size_bytes</code>, <code>error</code></td></tr>
+      <tr><td><code>notify_deliveries</code></td><td><code>dedupe_key</code> PRIMARY KEY, <code>event</code>, <code>text</code>, <code>status</code> (<code>pending</code> / <code>sent</code> / <code>dead</code>), <code>attempts</code>, <code>next_attempt_at</code>, <code>last_error</code>, <code>created_at</code>, <code>last_attempt_at</code>, <code>sent_at</code></td></tr>
+      <tr><td><code>notify_sent</code></td><td><code>key</code> PRIMARY KEY — 旧方式の送信済みキー (アップグレード直後の二重送信防止用に併用)</td></tr>
+      <tr><td><code>project_env</code></td><td><code>project_id</code>, <code>key</code>, <code>value</code>, <code>updated_at</code></td></tr>
+      <tr><td><code>templates</code></td><td><code>id</code> PRIMARY KEY, <code>spec</code> JSON, <code>updated_at</code></td></tr>
+      <tr><td><code>preview_probes</code> / <code>container_stats</code> / <code>auto_start_fired</code> / <code>audit</code></td><td>プローブ履歴・48h リソースサンプル・自動起動の重複防止・監査ログ (<code>id</code>, <code>created_at</code>, <code>actor</code>, <code>action</code>, <code>detail</code>)</td></tr>
     </tbody>
     </table>
   </div>
-  <p>audit の action: <code>create_admin</code> <code>create_user</code> <code>delete_user</code> <code>save_settings</code> <code>login</code> <code>login_failed</code> <code>login_throttled</code> <code>workspace_start</code> <code>workspace_stop</code> <code>workspace_pair</code> <code>admin_workspace_start</code> <code>admin_workspace_stop</code> <code>start_blocked</code> <code>idle_stop</code>。</p>
-  <p>セッション署名は <code>SESSION_SECRET</code> があればそれ、無ければ <code>/data/session-secret</code> に 48 バイトを生成して保存 (portal 再作成でもログインが維持される)。</p>
+  <p>audit の主な action: <code>create_admin</code> <code>create_user</code> <code>delete_user</code> <code>save_settings</code> <code>login</code> <code>login_failed</code> <code>login_throttled</code> <code>workspace_start</code> <code>workspace_stop</code> <code>admin_workspace_start</code> <code>admin_workspace_stop</code> <code>start_blocked</code> <code>idle_stop</code> <code>update_profile</code> <code>change_password</code> <code>change_password_failed</code> <code>reset_password</code> <code>git_credential_save</code> <code>git_credential_delete</code> <code>rename_project</code> <code>backup_start</code> <code>backup_complete</code> <code>backup_failed</code> <code>prune_backup</code> <code>delete_backup</code> <code>save_backup_settings</code> <code>restore_volume</code> <code>restore_portal_db</code> <code>test_webhook</code> <code>retry_notification</code> <code>disk_low</code> <code>backup_stale</code> など。</p>
+  <p>セッション署名は <code>SESSION_SECRET</code> があればそれ、無ければ <code>/data/session-secret</code> に 48 バイトを生成して保存 (portal 再作成でもログインが維持される)。ログイン時のセッションには <code>sv</code> (<code>users.session_version</code>) を含め、パスワード変更・管理者リセットで加算された古いセッションは失効する。v7 移行直後は既存ユーザーが一度再ログインする必要がある。Git 認証情報の暗号化鍵は <code>/data/secrets-key</code> (mode 0600、Fernet)。</p>
 </section>
 
 <section id="s9">
@@ -705,16 +711,16 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
     <caption>template.json のフィールド</caption>
     <thead><tr><th>キー</th><th>型</th><th>規則</th></tr></thead>
     <tbody>
-      <tr><td><code>id</code></td><td>string</td><td>省略時はディレクトリ名。</td></tr>
-      <tr><td><code>name</code> / <code>description</code></td><td>string</td><td>UI 表示用。</td></tr>
-      <tr><td><code>image</code></td><td>string</td><td>必須。存在しなければ pull。指紋にイメージIDを含める。</td></tr>
-      <tr><td><code>ports[]</code></td><td>array</td><td><code>container</code> は 1–65535、<code>offset</code> は 0–255。<code>offset 0</code> が無ければ OpenCode (4096) を自動挿入。<code>name</code> 省略時は <code>port-&lt;container&gt;</code>。</td></tr>
-      <tr><td><code>sidecars[]</code></td><td>array</td><td><code>name</code> (必須・alias 名)、<code>image</code>、<code>command</code>、<code>env</code>、<code>volumes[]</code> (<code>target</code> 必須、<code>name</code> 既定 <code>data</code>)、<code>memory</code> (既定 512m)、<code>cpus</code> (既定 0.5)、<code>pids</code> (既定 256)。</td></tr>
-      <tr><td><code>env</code></td><td>object</td><td>コンテナにそのまま渡す (空値は除外)。</td></tr>
+      <tr><td><code>id</code></td><td>string</td><td><code>^[a-z0-9][a-z0-9-]{1,30}$</code>。読み込み時はディレクトリ名、管理画面では必須。</td></tr>
+      <tr><td><code>name</code> / <code>description</code></td><td>string</td><td>UI 表示用。<code>name</code> は 1〜60 文字、<code>description</code> は 200 文字以内。</td></tr>
+      <tr><td><code>image</code></td><td>string</td><td>未指定なら <code>devhub/&lt;id&gt;:latest</code>。存在しなければ pull。指紋にイメージIDを含める。</td></tr>
+      <tr><td><code>ports[]</code></td><td>array</td><td>1 個以上。<code>container</code> は 1–65535、<code>offset</code> は <code>0</code>〜<code>WORKSPACE_SLOT_STRIDE-1</code> (既定 1〜9)。<code>offset 0</code> (OpenCode) は <code>container 4096</code> 固定で<strong>ちょうど 1 個</strong>必須 (自動挿入はしない)。<code>offset</code> の重複不可、<code>name</code> は 1〜32 文字で大文字小文字を区別せず重複不可。</td></tr>
+      <tr><td><code>env</code></td><td>object</td><td>メインコンテナへ渡す追加環境変数 (空値は除外)。キーは <code>[A-Z][A-Z0-9_]{0,63}</code> で最大 50 個、値は文字列で 4096 文字以内・合計 32 KiB 以内。値に NUL 不可。<code>PATH</code> <code>HOME</code> <code>USER</code> <code>SHELL</code> <code>PWD</code> <code>TMPDIR</code> <code>LANG</code> と <code>LLM_*</code> / <code>DEVHUB_*</code> / <code>OPENCODE_*</code> の接頭辞は予約済みで拒否。</td></tr>
+      <tr><td><code>sidecars[]</code></td><td>array</td><td><code>name</code> (必須・alias 名、<code>^[a-z0-9][a-z0-9-]{0,62}$</code>、重複不可)、<code>image</code>、<code>command</code> (空でない文字列または文字列 1〜128 個の配列)、<code>env</code> (値は文字列・整数・真偽値、最大 50 個・合計 16 KiB、<code>LLM_*</code> は予約済み)、<code>volumes[]</code> (<code>target</code> は <code>/</code> 始まりの安全な絶対パスで重複不可、<code>name</code> 既定 <code>data</code> は <code>^[a-z0-9][a-z0-9-]{0,30}$</code> で重複不可)、<code>memory</code> (既定 512m、6MiB〜1TiB)、<code>cpus</code> (既定 0.5、0.1〜64)、<code>pids</code> (既定 256、32〜1000000)。数値項目に真偽値は不可。</td></tr>
     </tbody>
     </table>
   </div>
-  <p>不正な定義 (型違い、範囲外ポート、<code>name</code の無い sidecar) はそのテンプレートを<strong>スキップ</strong>する。1ファイルの誤字で portal が起動不能にならない。読み込みは portal 起動時1回 (<code>DEVHUB_TEMPLATES_DIR</code>、既定 <code>/templates</code>)。</p>
+  <p><code>validate_spec()</code> は全項目のエラー (項目名 + 理由の日本語文字列) を収集し、<strong>env の値など秘密になり得る入力値はエラーメッセージに含めない</strong>。起動時・再読込時に不正なファイルや DB 上書きはそのテンプレートだけ<strong>スキップ</strong>し、理由を <code>template_errors</code> (<code>/healthz</code>・<code>/admin/resources</code>) に残す。1ファイルの誤字で portal が起動不能にならない。正規化 (<code>_normalize</code>) は副作用なく既定値のみ補い、不正値を黙って破棄・補完しない。読み込みは portal 起動時と管理画面の保存・削除時 (<code>DEVHUB_TEMPLATES_DIR</code>、既定 <code>/templates</code>)。</p>
   <p>starter の依存はイメージ側に入れる (<code>pip install --break-system-packages</code> は global、<code>npm install</code> は <code>/opt/starter/frontend</code>)。ボリュームへコピー後もそのまま動くため、初回起動時にネットワークが要らない。</p>
 </section>
 
@@ -734,7 +740,11 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
       <tr><td>外部モデルへのアクセス</td><td><code>LLM_LOCAL_ONLY=true</code> (既定) で <code>enabled_providers: ["local"]</code>。</td></tr>
       <tr><td>リソース枯渇</td><td>mem / cpus / pids limit、同時起動上限、アイドル停止。</td></tr>
       <tr><td>SQL インジェクション</td><td>全クエリがパラメータ化。DDL に文字列補間なし。</td></tr>
-      <tr><td>コマンドインジェクション</td><td>コンテナ内実行はすべて list 引数 (shell 経由なし)。</td></tr>
+      <tr><td>コマンドインジェクション</td><td>コンテナ内実行はすべて list 引数 (shell 経由なし)。スラッグは <code>valid_slug</code> 検証後に <code>shlex.quote</code>、helper コンテナの volume 名は regex 検証後に <code>shlex.quote</code>。</td></tr>
+      <tr><td>Git 認証情報の漏洩</td><td>DB には Fernet 暗号文のみ。<code>/data/secrets-key</code> (0600) と DB の両方が必要。コンテナへは <code>put_archive</code> の一時ファイル + <code>exec</code> で同期し、argv / env / 指紋 / ログ / 監査に出さない。秘密ファイルは 0600、<code>~/.ssh</code> は 0700。</td></tr>
+      <tr><td>セッションの残存</td><td>ログイン Cookie に <code>sv</code> を保持し、パスワード変更・管理者リセットで <code>session_version</code> を加算して既存セッションを失効。</td></tr>
+      <tr><td>Webhook 改ざん</td><td>秘密設定時は <code>X-DevHub-Timestamp.body</code> の HMAC-SHA256 を <code>X-DevHub-Signature-256</code> に付与。受信側で timestamp と <code>hmac.compare_digest</code> を検証可能。URL / 秘密はログ・監査・画面に出さない。</td></tr>
+      <tr><td>バックアップの不正操作</td><td>管理者専用・CSRF・確認入力必須。復元前に manifest の path と sha256 を検証し、stamp / volume 名を regex と manifest で確認。バックアップディレクトリは 700、ファイルは 600。</td></tr>
     </tbody>
     </table>
   </div>
@@ -747,7 +757,10 @@ scripts/build-images.sh           # devhub/base → 各テンプレートイメ�
 scripts/devhub-network.ps1        # Hyper-V / 従来ファイアウォール規則 (-Check / -Remove)
 scripts/smoke-test.sh             # 起動→ログイン→CSRF拒否→ワークスペース起動→pair→Cookie→deep link→spoofed Host
 wsl -d devhub -u dev -e bash -lc 'docker compose -f compose.platform.yaml up -d --build'
-curl http://localhost:8090/healthz   # {"status":"ok","templates":3,"running_workspaces":[…]}</code></pre>
+curl http://localhost:8090/healthz   # {"ok":true,"docker":true,"db":true,"templates":[...],...}
+curl "http://localhost:8090/healthz?strict=1"   # 異常・警告時は HTTP 503
+curl -H "Authorization: Bearer $DEVHUB_METRICS_TOKEN" http://localhost:8090/metrics
+pytest -q                         # Docker 不要のユニット/統合テスト (.github/workflows/tests.yml でも実行)</code></pre>
   <p>smoke test はテストユーザー <code>test</code> を作って削除する (home volume も削除)。実行前に <code>DEVHUB_ADMIN_PASSWORD</code> が必要。</p>
   <div class="tw">
     <table>
@@ -1004,8 +1017,8 @@ CREATE TABLE preview_probes (
   <h3 id="s13-12"><span class="n">13.12</span>監査ログ UI と Webhook 通知</h3>
   <ul>
     <li><code>GET /admin/audit</code> (管理者専用・ナビ「監査」): <code>audit</code> 表を新しい順に表示する。フィルタ <code>?actor=</code> (セレクト)・<code>?action=</code> (セレクト)・<code>?q=</code> (detail の LIKE 検索、<code>%</code> <code>_</code> はエスケープ)。ページングは keyset 方式で <code>?before=&lt;id&gt;</code> (200 件 + 1 件取得で「古いログへ」リンクを出す)。オフセットページングと違い書き込み中でも重複・欠落しない。</li>
-    <li>Webhook 通知: 設定 <code>notify_webhook_url</code> (空で無効) と <code>notify_events</code> (<code>idle_stop</code> / <code>start_blocked</code> / <code>probe_down</code> のカンマ区切り、チェックボックス UI)。60 秒周期の <code>_notify_pass</code> が <code>{"text": ...}</code> を JSON POST する (タイムアウト 5 秒)。</li>
-    <li>送信の重複防止: <code>notify_sent(key TEXT PRIMARY KEY)</code> 表。<code>audit:&lt;audit_id&gt;</code> と <code>probe:&lt;project&gt;:&lt;port&gt;:&lt;stamp&gt;</code> で管理し、送信成功時のみ記録するため送信失敗は次の周期で再試行される。監査イベントは直近 90 秒、プローブ転落は直近 150 秒の窓だけを見る (古い転落の再通知防止)。</li>
+    <li>Webhook 通知: 設定 <code>notify_webhook_url</code> (空で無効) と <code>notify_events</code> (<code>idle_stop</code> / <code>start_blocked</code> / <code>probe_down</code> / <code>disk_low</code> / <code>backup_failed</code> / <code>backup_stale</code> のカンマ区切り、チェックボックス UI)。60 秒周期の <code>_notify_pass</code> が JSON <code>{"text": ..., "event": ...}</code> を POST する。spec 14 以降は HMAC 署名・<code>notify_deliveries</code> による最大 5 回のバックオフ再試行・<code>/admin/notifications</code> の履歴/手動再送・テスト送信に対応 (13.17 参照)。</li>
+    <li>送信の重複防止: <code>notify_sent(key TEXT PRIMARY KEY)</code> 表 (旧互換) と <code>notify_deliveries</code>。<code>audit:&lt;audit_id&gt;</code> と <code>probe:&lt;project&gt;:&lt;port&gt;:&lt;stamp&gt;</code> で管理し、送信成功時のみ記録する。監査イベントは直近 90 秒、プローブ転落は直近 150 秒の窓だけを見る (古い転落の再通知防止)。</li>
     <li><code>probe_down</code> は up→down への転落のみ通知する (直近 2 回のプローブ比較)。停止中コンテナの down は「ユーザーが止めた」であって異常ではないため、稼働中ワークスペースのポートだけ通知し、アーカイブ済み・停止中はキーを記録してスキップする。</li>
     <li>Webhook URL は API キーを内包しうるため監査ログにもログにも記録しない (失敗は例外情報のみ log warning)。</li>
   </ul>
@@ -1035,8 +1048,17 @@ CREATE TABLE preview_probes (
   <h3 id="s13-16"><span class="n">13.16</span>テンプレート管理 (spec 08)</h3>
   <ul>
     <li><code>templates(id, spec JSON, updated_at)</code> 表。<code>load_templates()</code> は <code>templates/*/template.json</code> を読み、同じ id の DB 行で<strong>上書き</strong>する。ファイルが種、DB が編集版で、DB 行を削除するとファイル由来の定義に戻る。</li>
-    <li><code>GET/POST /admin/templates</code> (管理者): 一覧 (ports・必要ポート数・使用プロジェクト数・出所 DB/file) と追加・編集フォーム。<code>validate_spec()</code> が id 書式、ports 必須、offset 0 (OpenCode) ちょうど 1 個、offset 1〜<code>WORKSPACE_SLOT_STRIDE-1</code> 以内と重複なし、image 文字セット、sidecars の name を検証し、違反は日本語エラーとしてフォームに戻す。</li>
-    <li>使用中 (プロジェクト 1 件以上) のテンプレートは削除できない。保存・削除は <code>templates_map</code> を再読込し、監査に <code>save_template</code> / <code>delete_template</code> を残す。既存ワークスペースへの反映は次回起動時の再作成時 (指紋にテンプレートが含まれるため)。新しいイメージ名を使うには host 側でビルドが必要。</li>
+    <li><code>GET/POST /admin/templates</code> (管理者): 一覧 (ports・必要ポート数・使用プロジェクト数・出所 DB/file) と追加・編集フォーム。フォームは <code>env</code> を JSON で編集でき、保存失敗時も入力中の <code>env</code> / <code>sidecars</code> JSON を保持して再表示する。既存定義の未知トップレベルキーは保存時に保持する。<code>validate_spec()</code> が id 書式、name/description、ports 必須・offset 0 (OpenCode 4096) ちょうど 1 個・offset 1〜<code>WORKSPACE_SLOT_STRIDE-1</code> と重複なし・ポート名重複、image 文字セット、env のキー・予約 prefix・値型・サイズ、sidecar の name/image/env/volumes/memory/cpus/pids/command を検証し、違反は日本語エラー一覧としてフォームに戻す (秘密になり得る env 値はエラーに含めない)。</li>
+    <li>使用中 (プロジェクト 1 件以上) のテンプレートは削除できない。保存・削除は <code>templates_map</code> と <code>template_errors</code> を再読込し、監査に <code>save_template</code> / <code>delete_template</code> を残す。既存ワークスペースへの反映は次回起動時の再作成時 (指紋にテンプレートが含まれるため)。新しいイメージ名を使うには host 側でビルドが必要。</li>
+  </ul>
+  <h3 id="s13-17"><span class="n">13.17</span>Git 認証・バックアップ・監視・アカウント・通知・改名 (spec 09〜15)</h3>
+  <ul>
+    <li><strong>Git / PR 認証 (spec 09)</strong>: <code>/account/git</code> でホスト別に PAT またはパスフレーズなし OpenSSH 秘密鍵を登録 (1 ユーザー 20 件まで、同一ホストに PAT と SSH を併用可)。<code>git_credentials.secret_enc</code> に Fernet 暗号文のみ保存し、鍵は <code>/data/secrets-key</code> (0600)。保存・削除時に稼働中コンテナへ <code>put_archive</code> + <code>exec</code> で <code>base/devhub-git-sync.py</code> を実行して即時同期 (コンテナ再作成なし)。<code>~/.config/git/devhub-credentials</code>、<code>~/.ssh/devhub_*</code>、<code>~/.ssh/config</code> の managed ブロック、<code>~/.config/devhub/git/state.json</code>、GitHub PAT の <code>gh auth login</code> を更新する。停止中の登録は次回起動時に同期し、<code>AGENTS.md</code> に設定済みホストと秘密ファイルを扱う注意を追記する。<code>gh</code> は v2.108.0 固定 + SHA256 検証で base イメージに導入。</li>
+    <li><strong>バックアップ・復元 (spec 10)</strong>: <code>_backup_loop</code> が設定 (<code>backup_enabled=true</code>, <code>backup_interval_hours=24</code>, <code>backup_keep=7</code>) を 60 秒ごとに確認し、<code>/data/backups/&lt;stamp&gt;.partial</code> に SQLite backup API の <code>portal.db</code>、<code>secrets-key</code>、<code>session-secret</code>、<code>bundles.tar.gz</code>、全 <code>devhub.managed=true</code> volume の tar.gz、<code>manifest.json</code> (size/sha256) を作成して確定ディレクトリへ atomic rename。helper コンテナ (<code>devhub/base:latest</code>、ラベル <code>devhub.backup=true</code>) は portal データ mount と対象 volume を同時マウントし、ネットワーク無効で実行。失敗時は <code>backup_runs</code> に failed・audit <code>backup_failed</code> を残し 60 分後に再試行。管理画面 <code>/admin/backups</code> から手動実行・設定・manifest 項目のダウンロード・削除・volume 復元 (停止中のみ、欠損 volume はラベル付き再作成)・ポータル DB 復元 (stamp 完全一致、事前自動バックアップ、<code>portal.db</code> と <code>secrets-key</code> を戻す、<code>session-secret</code> は維持) ができる。バックアップに <code>.env</code> / compose は含まれない。</li>
+    <li><strong>監視・ヘルス (spec 11)</strong>: <code>GET /healthz</code> は <code>ok</code>, <code>docker</code>, <code>db</code>, <code>templates</code>, <code>templates_ok</code>, <code>template_errors</code>, <code>schema_version</code>, <code>disk</code> (バックアップ先 FS の空き/使用率/warn), <code>backup</code> (enabled/last_ok_at/age_hours/stale), <code>running_workspaces</code>, <code>max_running_workspaces</code>, <code>timestamp</code>, <code>uptime_seconds</code> を返す。<code>?strict=1</code> は <code>ok=false</code> / <code>disk.warn</code> / <code>backup.stale</code> で 503。設定は <code>disk_warn_percent=80</code> (0〜99), <code>disk_critical_free_mb=1024</code> (0〜1048576), <code>backup_stale_hours=36</code> (1〜720)。<code>_health_pass</code> は UTC 日 1 回 <code>disk_low</code> / <code>backup_stale</code> を監査に残す。<code>GET /metrics</code> は <code>DEVHUB_METRICS_TOKEN</code> 未設定で 404、Bearer 不一致で 401、一致で Prometheus text (devhub_* と最新 container_stats)。<code>/admin/resources</code> にディスク・バックアップ・稼働数・テンプレートエラー・スキーマ・稼働時間のサマリを表示。</li>
+    <li><strong>アカウントとセッション (spec 13)</strong>: <code>/account</code> で表示名 (1〜60 文字) とパスワード (10〜200 文字、現在確認・確認一致・旧と別) を変更。<code>users.session_version</code> を Cookie の <code>sv</code> と照合し、<code>update_password</code> がハッシュ更新と加算を原子的に行う。自己変更は現セッションへ新 CSRF で継続、他セッションは失効。管理者リセットは対象を失効させ監査 <code>reset_password</code> を残し、自己リセットは <code>/login?expired=1</code> へ。</li>
+    <li><strong>Webhook 署名・再試行 (spec 14)</strong>: <code>notify_webhook_secret</code> 設定時、UTF-8 JSON <code>{"text","event"}</code> に対して <code>X-DevHub-Event</code> / <code>X-DevHub-Delivery</code> / <code>X-DevHub-Timestamp</code> / <code>X-DevHub-Signature-256</code> (<code>sha256=HMAC-SHA256(secret, timestamp + "." + body)</code>) を付与。未設定時は署名ヘッダなし。配信は <code>notify_deliveries</code> で管理し、最大 5 回・バックオフ 60/300/900/3600 秒、5 回失敗で <code>dead</code>、成功で <code>sent</code>。<code>_notify_pass</code> は毎パス最大 10 件・1 件 5 秒タイムアウト、失敗は分類文字列のみ保存 (<code>http_&lt;code&gt;</code> / <code>timeout</code> / <code>connection_error</code> / <code>invalid_url</code>)。イベント無効化で該当 pending を削除、30 日超の sent/dead を prune。管理画面 <code>/admin/notifications</code> で履歴・status フィルタ・手動再送 (次の 60 秒パス)、設定画面でテスト送信。URL/秘密は GET 画面・監査・ログ・エラーに出さない。</li>
+    <li><strong>プロジェクト改名 (spec 15)</strong>: ダッシュボードの編集から全プロジェクトの表示名 (1〜80 文字) を変更可能。追加プロジェクトのスラッグは <code>valid_slug</code>・<code>default</code> 不可・重複不可・非アーカイブ・コンテナ running 時のみ変更可 (<code>/home/dev/projects/&lt;old&gt;</code> を <code>mv</code> してから DB 更新、DB 失敗時は逆移動で補償、.devhub.json / AGENTS.md 再生成、監査 <code>rename_project</code>)。default のスラッグは固定。既存 OpenCode セッションは新パスで開き直しが必要。</li>
   </ul>
 </section>
 

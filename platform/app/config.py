@@ -42,6 +42,15 @@ class Config:
         self.DATA_DIR = _data_dir()
         self.DB_PATH = self.DATA_DIR / "portal.db"
         self.SECRET_FILE = self.DATA_DIR / "session-secret"
+        self.SECRETS_KEY_FILE = Path(
+            os.environ.get("DEVHUB_SECRETS_KEY_FILE", str(self.DATA_DIR / "secrets-key"))
+        )
+        self.BACKUP_DIR = Path(
+            os.environ.get("DEVHUB_BACKUP_DIR", str(self.DATA_DIR / "backups"))
+        )
+        self.BACKUP_HELPER_IMAGE = os.environ.get("DEVHUB_BACKUP_HELPER_IMAGE", "devhub/base:latest")
+        self.BACKUP_MIN_FREE_BYTES = _int("DEVHUB_BACKUP_MIN_FREE_BYTES", 512 * 1024 * 1024)
+        self.METRICS_TOKEN = os.environ.get("DEVHUB_METRICS_TOKEN", "").strip()
         self.TEMPLATES_DIR = Path(os.environ.get("DEVHUB_TEMPLATES_DIR", "/templates"))
 
         self.ADMIN_USERNAME = os.environ.get("DEVHUB_ADMIN_USER", "admin").strip() or "admin"
