@@ -313,25 +313,44 @@ def validate_backup_settings(
 def _portal_data_mount(client) -> dict:
     """Find the mount corresponding to DATA_DIR on the portal container."""
     hostname = socket.gethostname()
-    container = None
-    for candidate in (hostname, os.environ.get("DEVHUB_PORTAL_CONTAINER", "").strip()):
+    containers = []
+    candidates = [hostname, os.environ.get("DEVHUB_PORTAL_CONTAINER", "").strip()]
+    for candidate in candidates:
         if not candidate:
             continue
         try:
-            container = client.containers.get(candidate)
-            break
+            containers.append(client.containers.get(candidate))
         except Exception:
             continue
-    if container is None:
+    if not containers:
+        # With network_mode: host the container hostname is the WSL host name
+        # rather than the container id, so fall back to compose labels.
+        for label in (
+            "com.docker.compose.service=portal",
+            "com.docker.compose.project=devhub",
+        ):
+            try:
+                for container in client.containers.list(
+                    all=True, filters={"label": label}
+                ):
+                    if container not in containers:
+                        containers.append(container)
+            except Exception:
+                continue
+    if not containers:
         raise BackupError("ポータルコンテナの mount 情報を取得できません")
-    attrs = getattr(container, "attrs", {}) or {}
-    for mount in attrs.get("Mounts", []) or []:
-        if mount.get("Destination") != str(cfg.DATA_DIR):
-            continue
-        if mount.get("Type") == "volume" and mount.get("Name"):
-            return {"type": "volume", "source": mount["Name"]}
-        if mount.get("Source"):
-            return {"type": "bind", "source": mount["Source"]}
+    for container in containers:
+        attrs = getattr(container, "attrs", {}) or {}
+        for mount in attrs.get("Mounts", []) or []:
+            if (mount.get("Destination") or mount.get("destination")) != str(cfg.DATA_DIR):
+                continue
+            mount_type = mount.get("Type") or mount.get("type")
+            mount_name = mount.get("Name") or mount.get("name")
+            source = mount.get("Source") or mount.get("source")
+            if mount_type == "volume" and mount_name:
+                return {"type": "volume", "source": mount_name}
+            if source:
+                return {"type": "bind", "source": source}
     raise BackupError("ポータルのデータ volume を特定できません")
 
 

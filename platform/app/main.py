@@ -2394,21 +2394,15 @@ async def admin_backups_run(request: Request, csrf: str = Form("")):
     if lock is None:
         lock = threading.Lock()
         request.app.state.backup_lock = lock
-    if not lock.acquire(blocking=False):
+    # _run_backup_safe acquires the same lock inside the worker thread.
+    if lock.locked():
         msg_text = "バックアップは既に実行中です"
         return RedirectResponse(
             f"/admin/backups?msg={urllib.parse.quote(msg_text)}", status_code=303
         )
     app_obj = request.app
     db.audit(admin["username"], "backup_start", "manual")
-
-    async def _runner():
-        try:
-            await asyncio.to_thread(_run_backup_safe, app_obj, "manual")
-        finally:
-            lock.release()
-
-    asyncio.create_task(_runner())
+    asyncio.create_task(asyncio.to_thread(_run_backup_safe, app_obj, "manual"))
     msg_text = "バックアップを開始しました。結果は一覧で確認してください"
     return RedirectResponse(
         f"/admin/backups?msg={urllib.parse.quote(msg_text)}", status_code=303
