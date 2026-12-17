@@ -210,6 +210,44 @@ def test_dashboard_with_running_workspace_and_projects(cfg, client, fake_manager
     assert "OpenCode を開く" in page.text
     assert "/workspace/stop" in page.text
 
+    # OpenCode 2.6+ pairing: session deep link with the one-time #pair fragment.
+    # A loopback Host header counts as a trusted host for server-side pairing.
+    pair = client.get(
+        "/workspace/pair", headers={"host": "127.0.0.1:8090"}, follow_redirects=False
+    )
+    assert pair.status_code == 303
+    location = pair.headers["location"]
+    assert "/?session=sed-1#pair=fake-pair-code" in location
+    assert "set-cookie" not in pair.headers
+
+    # A declared public host wins over a spoofed Host header, so pairing never
+    # targets the attacker-controlled name.
+    db.save_settings({"public_host": "192.168.0.63"})
+    spoofed = client.get(
+        "/workspace/pair", headers={"host": "spoofed.example.com"}, follow_redirects=False
+    )
+    assert spoofed.status_code == 303
+    assert spoofed.headers["location"].startswith("http://192.168.0.63:30000/")
+    assert "spoofed.example.com" not in spoofed.headers["location"]
+
+    # Without a declared host, a non-private Host header gets the browser-side
+    # handoff page instead of a server-side pairing code.
+    db.save_settings({"public_host": ""})
+    handoff = client.get(
+        "/workspace/pair", headers={"host": "spoofed.example.com"}, follow_redirects=False
+    )
+    assert handoff.status_code == 200
+    assert "location" not in handoff.headers
+
+    # Legacy OpenCode (< 2.6): fall back to forwarding the session cookie.
+    fake_manager.browser_pair_fragment = lambda ws, host: None
+    legacy = client.get(
+        "/workspace/pair", headers={"host": "127.0.0.1:8090"}, follow_redirects=False
+    )
+    assert legacy.status_code == 303
+    assert "opencode=cookie-value" in legacy.headers["set-cookie"]
+    assert legacy.headers["location"].endswith("/?session=sed-1")
+
 
 def test_project_ownership_and_unknown_template(cfg, client_factory):
     from conftest import create_user

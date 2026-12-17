@@ -27,9 +27,8 @@
     window.location.replace(target);
   }
   frame.addEventListener('load', () => setTimeout(open, 400));
-  // ペアリンクの適用(302 とセッション Cookie)を待ってから移動する。
-  // 先に移動すると OpenCode の API が 401 (WWW-Authenticate: Basic) を返し、
-  // ブラウザのログインダイアログが一瞬出て消える。
+  // ペアリンクの適用(リダイレクトとログイン情報の保存)を待ってから移動する。
+  // 先に移動すると未認証のまま OpenCode のページを開いてしまう。
   setTimeout(() => {
     if (moved) return;
     statusEl.textContent = 'ペアリングの適用に時間がかかっています。下の「セッションを開く」を押してください。';

@@ -32,10 +32,12 @@ from .templates_repo import OPENCODE_PORT
 log = logging.getLogger("devhub.docker")
 
 PAIR_RE = re.compile(r"https?://\S+/auth/connect/\S+")
+PAIR_FRAGMENT_RE = re.compile(r"^#(pair|token)=([A-Za-z0-9._~-]{1,512})$")
 COOKIE_VALUE_RE = re.compile(r"[A-Za-z0-9._-]{1,512}")
 TITLE_RE = re.compile(r"<title[^>]*>([^<]{1,160})", re.IGNORECASE)
 MANAGED_LABEL = "devhub.managed"
-# OpenCode deep links are /server/<base64url(origin)>/session/<session id>.
+# OpenCode 2.6+ web UI deep links are /?session=<session id>; pairing links
+# redirect to /#pair=<code> and the SPA stores its sign-in token in localStorage.
 WORKSPACE_DIR = "/home/dev/workspace"
 # Extra projects of the same user live here, sharing the one container (spec 13.1).
 PROJECTS_DIR = "/home/dev/projects"
@@ -941,6 +943,38 @@ class DockerManager:
             time.sleep(2)
         raise WorkspaceError(f"could not create pairing link: {last_error[:400]}")
 
+    def browser_pair_fragment(self, ws, public_host: str) -> str | None:
+        """Return the "#pair=<code>" / "#token=<code>" fragment for a fresh pairing link.
+
+        OpenCode 2.6 replaced the session cookie with a single-use browser code:
+        GET /auth/connect/<code> answers 302 with Location "/#pair=<code>" and the
+        SPA exchanges it for a localStorage sign-in token. Returns None for older
+        servers that answer with Set-Cookie instead.
+        """
+        link = self.pairing_link(ws, public_host)
+        container = self.client.containers.get(ws["container_name"])
+        result = container.exec_run(
+            [
+                "curl", "-s", "-o", "/dev/null", "-D", "-", "-m", "10",
+                "-H", "Accept: text/html", "-A", "Mozilla/5.0", link,
+            ],
+            user="dev",
+            demux=False,
+        )
+        output = (result.output or b"").decode("utf-8", "replace")
+        if result.exit_code != 0:
+            raise WorkspaceError(
+                f"could not resolve pairing link: exit {result.exit_code} {output.strip()[:200]}"
+            )
+        for line in output.splitlines():
+            if not line.lower().startswith("location:"):
+                continue
+            location = line.split(":", 1)[1].strip()
+            fragment = location.split("#", 1)[1] if "#" in location else ""
+            if PAIR_FRAGMENT_RE.match(f"#{fragment}"):
+                return f"#{fragment}"
+        return None
+
     def pair_cookie(self, ws, public_host: str) -> tuple[str, str]:
         """Apply a pairing link from inside the container and return the session cookie it mints.
 
@@ -1038,8 +1072,7 @@ class DockerManager:
         if target is None:
             raise WorkspaceError("template has no OpenCode port")
         origin = f"http://{public_host}:{target[1]}"
-        key = base64.urlsafe_b64encode(origin.encode("utf-8")).decode("ascii").rstrip("=")
-        return f"{origin}/server/{key}/session/{session_id}"
+        return f"{origin}/?session={session_id}"
 
     # --------------------------------------------------------------------- idle
 

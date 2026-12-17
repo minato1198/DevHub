@@ -32,11 +32,11 @@ Windows Server
 | Git 認証 | `/account/git` でホスト別に PAT / パスフレーズなし SSH 秘密鍵を登録。Fernet 暗号化で DB 保存し、稼働中コンテナへ再作成なしで exec 同期。GitHub は `gh` CLI で `gh pr create` 可 |
 | モデル | `local/qwen3.8-flash-next-iq3_xxs`（Qwen3.8 Flash Next, 131072 ctx / 32000 out, 推論・画像入力対応） |
 | OpenCode | 各コンテナで `opencode serve --hostname 0.0.0.0 --port 4096 --service` |
-| 自動ログイン | ポータルがワークスペース内で `opencode pair --url http://<host>:<port>` を適用し、発行されたセッション Cookie(`opencode_session_<port>`, 30日)をブラウザに渡して `/home/dev/workspace` のセッションへ直接リダイレクト |
+| 自動ログイン | ポータルが `opencode pair --url http://<host>:<port>` で1回限りのコードを発行し、`/?session=<id>#pair=<code>` へリダイレクト。OpenCode 2.6+ の Web UI はコードを localStorage のサインイントークンに交換し、`/home/dev/workspace` のセッションを直接開く |
 | OpenCode を開く | ダッシュボードのリンクはすべて別タブで開く。「起動して開く」も OpenCode 用のタブを別に開き、このタブはダッシュボードに残る |
 | 決まり事 | 起動ごとに `/home/dev/workspace/AGENTS.md` の DevHub ブロックを書き換え、公開プレビューURL・`0.0.0.0` バインド・コンテナ内完結・コミット規則をエージェントに伝える(ブロックの外はユーザー編集可) |
 | Git | ワークスペースは `git init -b main` 済みで、コミット身元は `<user>@devhub.local`。エージェントが自分でコミットできる |
-| セッション | 未使用のワークスペースセッションがあれば再利用、無ければ `DevHub` タイトルで新規作成。直接URLは `/server/<base64url(origin)>/session/<id>` |
+| セッション | 未使用のワークスペースセッションがあれば再利用、無ければ `DevHub` タイトルで新規作成。直接URLは `http://<host>:<port>/?session=<id>`（未認証なら `#pair=<code>` 付きで開く） |
 | ポート | 1ユーザー10個。`30000 + (slot-1)*10` から。offset 0 が OpenCode |
 | 永続化 | `devhub-home-<user>` を `/home/dev` にマウント。プロジェクトは `/home/dev/workspace` |
 | 制限 | 2.5GB RAM / 1.5 CPU / pids 1024（`.env` で変更可） |
@@ -164,11 +164,13 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
    ポータルに表示されるプレビュー URL を開く。
 5. 作業内容は `/home/dev` の volume に残る。コンテナを停止・再作成しても保持される。
 
-ペアリングはブラウザ側では完結しません。ポータルがワークスペース内でワンタイムリンクを適用し、
-発行された `opencode_session_<port>` Cookie(30日)をレスポンスに載せてセッションURLへ
-リダイレクトするため、手動でペアリング画面を出す必要はありません。リダイレクトが失敗した場合は
-引き継ぎページの「セッションを開く」→ だめなら「ペアリングリンクを開く」の順で再試行してください
-（OpenCode のセッション自体は30日保持）。
+ペアリングはブラウザ側では完結しません。ポータルがワークスペース内でワンタイムリンクを発行し、
+OpenCode 2.6+ では `/#pair=<code>` フラグメントをセッション URL に付けて
+`/?session=<id>#pair=<code>` へリダイレクトします。OpenCode の Web UI はコードを
+localStorage のサインイントークンに交換するため、手動でペアリング画面を出す必要はありません。
+古い OpenCode (< 2.6) では従来どおり `opencode_session_<port>` Cookie(30日)を転送します。
+リダイレクトが失敗した場合は引き継ぎページの「セッションを開く」→ だめなら
+「ペアリングリンクを開く」の順で再試行してください（OpenCode のセッション自体は30日保持）。
 
 ## テンプレート
 
@@ -524,13 +526,15 @@ curl.exe -H "Authorization: Bearer <token>" http://localhost:8090/metrics
   社内LAN限定で運用し、必要になったら Caddy 等で TLS を終端してください。
 - ポータルは Docker socket を持つため、ポータルの侵害はホスト全体の侵害に相当します。
   管理者アカウントのパスワードと `.env` の管理に注意してください。
-- ペアリングのサーバー側適用（ワークスペース内にワンタイムリンクを適用してセッション
-  Cookie を受け取る処理）は、管理画面で宣言した公開ホスト、またはプライベートアドレス
-  リテラル/`localhost` に対してだけ行います。Host ヘッダーから導いたホストには Cookie を
-  発行せず、ブラウザ側の手動引き継ぎページにフォールバックします（Host ヘッダー偽装で
-  ワンタイムトークンを外部へ流出させないため）。
-- 引き継ぎでブラウザに渡す Cookie は `opencode_session_<公開ポート>` と確認した値だけです。
-  ワークスペースが別の Cookie 名（例: ポータル自身の `session`）を返しても拒否します。
+- ペアリングのサーバー側適用（ワークスペース内にワンタイムリンクを適用して `#pair=` フラグメント
+  またはセッション Cookie を取得する処理）は、管理画面で宣言した公開ホスト、またはプライベート
+  アドレスリテラル/`localhost` に対してだけ行います。Host ヘッダーから導いたホストには
+  コードや Cookie を発行せず、ブラウザ側の手動引き継ぎページにフォールバックします
+  （Host ヘッダー偽装でワンタイムトークンを外部へ流出させないため）。
+- フラグメントは `#pair=<code>` / `#token=<code>`（`[A-Za-z0-9._~-]{1,512}`）の形だけを
+  受け入れます。古い OpenCode 向けに転送する Cookie は `opencode_session_<公開ポート>` と
+  確認した値だけで、ワークスペースが別の Cookie 名（例: ポータル自身の `session`）を返しても
+  拒否します。
 - ログインは CSRF トークン必須、さらにユーザー名 + クライアントIPごとに 60秒中10回まで
   （超過時は 1分待ってから再試行）。失敗は `audit` に残ります。パスワード変更・管理者リセット時は `session_version` を上げて既存セッションを失効させます。
 - Git 認証情報は Fernet 暗号化して DB に保存し、暗号化鍵は `/data/secrets-key`（mode 0600）に置きます。平文は UI・監査ログ・アプリログ・コンテナ env・argv・構成指紋に出しません。鍵と DB はセットでバックアップしてください。
@@ -560,9 +564,9 @@ curl.exe -H "Authorization: Bearer <token>" http://localhost:8090/metrics
 | ポータルに LAN から繋がらない | `.\scripts\devhub-network.ps1 -Check` でモードと到達性を確認。mirrored なら Hyper-V ファイアウォール規則、nat なら portproxy と WSL IP を確認 |
 | 数分ごとにポータルごと止まる | WSL が idle で VM を終了させています（`wsl --list --verbose` が Stopped）。`.\scripts\install-keepalive-task.ps1` を登録するか、`.\scripts\keepalive.ps1` を手動で常駐させてください |
 | プレビュー URL（30000 以降）が LAN 端末から開けない | `DevHub Workspaces` 規則が無いと Windows ファイアウォールが通信を落とします。管理者 PowerShell で `.\scripts\devhub-network.ps1`（`-PortalOnly` を付けない）を実行し、別端末から `curl.exe http://<host>:30020/` が 200 を返すことを確認してください |
-| `Pairing link expired or already used` | ペアリングリンクは1回限り・5分有効。ダッシュボードで「起動」（または「再起動」）を押して新しいリンクを取得してください |
-| OpenCode は開くがセッションが動かない | 引き継ぎページの「セッションを開く」URLが `/server/<base64url(origin)>/session/<id>` になっているか確認。`docker exec -u dev devhub-ws-<user> opencode api GET /api/session` で `/home/dev/workspace` のセッション一覧が見えるか |
-| OpenCode を開くとブラウザのログインダイアログが一瞬出て消える | OpenCode の API は Basic 認証(`401` + `WWW-Authenticate: Basic realm="Secure Area"`)。セッション Cookie が無い状態で OpenCode のページが起動するとブラウザが認証ボックスを出し、アプリの再試行で閉じます。ポータルは Cookie を先に渡すため、出る場合は Cookie が破棄された直後(コンテナ再作成後や別ブラウザ)です。「OpenCode を開く」を押し直してください |
+| `Pairing link expired or already used` | ペアリングコードは1回限り・5分有効。ダッシュボードの「OpenCode を開く」を押し直して新しいコードを取得してください（OpenCode 2.6+ では自動で取得します） |
+| OpenCode が真っ黒／骨組みだけ表示される | 古い版の OpenCode が `/server/.../session/...` 形式のURLを開いていた場合に起こります。ポータルを更新して「OpenCode を開く」を押し直し、`/?session=<id>` 形式で開くことを確認してください。ブラウザの古いタブやキャッシュが残る場合はハードリロード（Ctrl+Shift+R）。`docker exec -u dev devhub-ws-<user> opencode api GET /api/session` で `/home/dev/workspace` のセッションが見えるかも確認 |
+| OpenCode の「サーバーに接続」画面が出る | サインイントークンがブラウザの localStorage に無い状態です。ダッシュボードの「OpenCode を開く」から開き直してください（`#pair=<code>` が自動で付与されます） |
 | 起動が `error` になる | `docker logs devhub-ws-<user>`、ポート衝突、イメージの有無を確認 |
 | 「これ以上起動できません」 | 同時起動上限に到達。管理画面のユーザー一覧の「起動中 N / 上限」を確認し、不要なワークスペースを停止するか上限を上げる |
 | ペアリングリンクが作れない | コンテナ内で `opencode serve` が起動しているか、`OPENCODE_PASSWORD` が一致しているか確認 |

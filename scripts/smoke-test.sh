@@ -85,14 +85,30 @@ curl -sS -b "$TMP/user.jar" "$BASE/workspace/pair" -o "$TMP/pair.out" -D "$TMP/p
 SESSION_URL="$(grep -i '^location:' "$TMP/pair.headers" | tail -1 | sed -E 's/^[Ll]ocation: *//' | tr -d '\r')"
 OC_COOKIE="$(grep -i '^set-cookie:' "$TMP/pair.headers" | tail -1 | sed -E 's/^[Ss]et-cookie: *([^;]+).*/\1/' | tr -d '\r')"
 [ -n "$SESSION_URL" ] || { echo "pair did not redirect to a session URL" >&2; exit 1; }
-[ -n "$OC_COOKIE" ] || { echo "pair did not set an OpenCode session cookie" >&2; exit 1; }
-echo "session: ${SESSION_URL##*/}  cookie: ${OC_COOKIE%%=*}"
+SESSION_ID="$(sed -E 's/.*[?&]session=([^&#]+).*/\1/' <<<"$SESSION_URL")"
+case "$SESSION_URL" in
+  *"#pair="*|*"#token="*)
+    # OpenCode 2.6+: the browser exchanges the one-time fragment for a token.
+    echo "session: ${SESSION_ID}  pairing: #fragment"
+    ;;
+  *)
+    [ -n "$OC_COOKIE" ] || { echo "pair did not set an OpenCode session cookie" >&2; exit 1; }
+    SESSION_ID="${SESSION_URL##*/}"
+    echo "session: ${SESSION_ID}  cookie: ${OC_COOKIE%%=*}"
+    ;;
+esac
 # WSL cannot hairpin the LAN address, so reach the same published port on loopback.
-LOOPBACK_URL="$(sed -E 's#^https?://[^/:]+(:[0-9]+)#http://127.0.0.1\1#' <<<"$SESSION_URL")"
-curl -sS -m 20 -H 'Accept: text/html' -A 'Mozilla/5.0' -b "$OC_COOKIE" \
-  "$LOOPBACK_URL" -o "$TMP/oc.html" -w 'opencode status %{http_code}\n'
+BASE_URL="$(sed -E 's#(https?://[^/]+).*#\1#' <<<"$SESSION_URL")"
+LOOPBACK_BASE="$(sed -E 's#^https?://[^/:]+(:[0-9]+)#http://127.0.0.1\1#' <<<"$BASE_URL")"
+if [ -n "$OC_COOKIE" ]; then
+  curl -sS -m 20 -H 'Accept: text/html' -A 'Mozilla/5.0' -b "$OC_COOKIE" \
+    "$LOOPBACK_BASE/?session=${SESSION_ID}" -o "$TMP/oc.html" -w 'opencode status %{http_code}\n'
+else
+  curl -sS -m 20 -H 'Accept: text/html' -A 'Mozilla/5.0' \
+    "$LOOPBACK_BASE/?session=${SESSION_ID}" -o "$TMP/oc.html" -w 'opencode status %{http_code}\n'
+fi
 grep -qi 'opencode' "$TMP/oc.html"
-docker exec -u dev "devhub-ws-${TEST_USER}" opencode api GET "/api/session/${SESSION_URL##*/}" \
+docker exec -u dev "devhub-ws-${TEST_USER}" opencode api GET "/api/session/${SESSION_ID}" \
   | grep -q '/home/dev/workspace' \
   || { echo "the session is not rooted at /home/dev/workspace" >&2; exit 1; }
 echo "workspace session OK"

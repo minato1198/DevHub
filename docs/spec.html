@@ -645,7 +645,7 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
 
 <section id="s7">
   <h2><span class="n">7</span>認証とセッション</h2>
-  <p>2層になっている。ポータルは署名付き Cookie (<code>session</code>、SameSite=Lax、HttpOnly) でログイン状態を保つ。OpenCode サーバーは Basic 認証 (<code>dev</code> / <code>opencode_password</code>) を使い、ワンタイムの pairing link でブラウザにセッション Cookie を配る。</p>
+  <p>2層になっている。ポータルは署名付き Cookie (<code>session</code>、SameSite=Lax、HttpOnly) でログイン状態を保つ。OpenCode サーバーは Basic 認証 (<code>dev</code> / <code>opencode_password</code>) を使い、ワンタイムの pairing link でブラウザにサインイン用コードを配る（OpenCode 2.6+ は <code>#pair=&lt;code&gt;</code> を localStorage のトークンに交換、古い版はセッション Cookie を発行）。</p>
   <figure>
     <svg viewBox="0 0 960 430" role="img" aria-label="OpenCode セッションの確立手順">
       <rect class="cap" x="34" y="18" width="120" height="34"/><text class="t" x="50" y="40">ブラウザ</text>
@@ -657,20 +657,20 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
       <path class="ln" d="M310 118 L555 118"/><text class="s" x="316" y="112">exec opencode pair --url http://host:30000</text>
       <path class="ln" d="M555 152 L310 152"/><text class="s" x="330" y="146">https://host:30000/auth/connect/&lt;token&gt;</text>
       <path class="ln" d="M310 186 L775 186"/><text class="s" x="316" y="180">exec curl -s -D - &lt;link&gt;  (10秒)</text>
-      <path class="ln" d="M775 220 L310 220"/><text class="s" x="330" y="214">Set-Cookie: opencode_session_30000=&lt;value&gt;</text>
-      <rect class="box" x="236" y="234" width="150" height="52"/><text class="s" x="244" y="250">名前と値を検証</text><text class="s" x="244" y="266">opencode_session_&lt;公開port&gt;</text><text class="s" x="244" y="280">[A-Za-z0-9._-]{1,512}</text>
-      <path class="ln flow" d="M310 306 L94 306"/><text class="m" x="100" y="300">303 + Set-Cookie → /server/&lt;base64url(origin)&gt;/session/&lt;id&gt;</text>
-      <path class="ln flow" d="M94 340 L555 340"/><text class="m" x="100" y="334">GET deep link (cookie 添付) → 200</text>
+      <path class="ln" d="M775 220 L310 220"/><text class="s" x="330" y="214">302 Location: /#pair=&lt;code&gt;（旧版は Set-Cookie）</text>
+      <rect class="box" x="236" y="234" width="170" height="52"/><text class="s" x="244" y="250">フラグメントの形を検証</text><text class="s" x="244" y="266">#pair= / #token=</text><text class="s" x="244" y="280">[A-Za-z0-9._~-]{1,512}</text>
+      <path class="ln flow" d="M310 306 L94 306"/><text class="m" x="100" y="300">303 → http://host:30000/?session=&lt;id&gt;#pair=&lt;code&gt;</text>
+      <path class="ln flow" d="M94 340 L555 340"/><text class="m" x="100" y="334">GET deep link → 200、SPA がトークンを保存</text>
       <text class="s" x="34" y="372">サーバー側で行うのは「宣言済みホスト」か「プライベートアドレス」のときだけ。</text>
       <text class="s" x="34" y="390">それ以外 (Host ヘッダー由来のホスト) はブラウザ側 handoff にフォールバックし、</text>
       <text class="s" x="34" y="408">ワンタイムトークンをヘッダーの指す先へ送らない。</text>
     </svg>
-    <figcaption>図 6 — pairing をコンテナ内で適用し、発行されたセッション Cookie を portal が直接ブラウザに渡す。ブラウザは未認証状態で OpenCode のページを開かない (未認証応答は 401 + <code>WWW-Authenticate: Basic</code> で、一時的なログインダイアログの原因になっていた)。</figcaption>
+    <figcaption>図 6 — pairing をコンテナ内で適用し、portal がワンタイムのペアリングコードを deep link に付けてブラウザへ渡す。ブラウザは未認証状態で OpenCode のページを開かない (OpenCode 2.6+ はコードを localStorage のサインイントークンに交換し、古い版はセッション Cookie を受け取る)。</figcaption>
   </figure>
   <ul>
     <li>セッションは <code>/home/dev/workspace</code> を root にするものを再利用し、無ければ <code>POST /api/session</code> で <code>title: "DevHub"</code> を作成する。</li>
-    <li>deep link は <code>http://&lt;host&gt;:&lt;port&gt;/server/&lt;base64url(origin)&gt;/session/&lt;session id&gt;</code>。</li>
-    <li>Cookie の寿命は OpenCode と同じ 30 日。コンテナが公開ホストに到達できない場合は <code>open_session.html</code> が pairing link を適用してから遷移する。</li>
+    <li>deep link は <code>http://&lt;host&gt;:&lt;port&gt;/?session=&lt;session id&gt;</code>。OpenCode 2.6+ では未認証ブラウザ向けに <code>#pair=&lt;code&gt;</code> を付け、<code>/auth/connect/&lt;token&gt;</code> が返す <code>Location</code> フラグメントを検証して転送する。</li>
+    <li>古い OpenCode (&lt; 2.6) ではセッション Cookie (<code>opencode_session_&lt;port&gt;</code>、30日) を転送する。コンテナが公開ホストに到達できない場合は <code>open_session.html</code> が pairing link を適用してから遷移する。</li>
     <li>OpenCode のポートへ直接アクセスした場合、Basic 認証のユーザー名は <code>dev</code>、パスワードは DB の <code>opencode_password</code> (ダッシュボードの「OpenCode パスワード」)。</li>
     <li>「起動して開く」は <code>POST /workspace/start</code> を送り返し、応答が <code>ready</code> になったら <code>window.open</code> で OpenCode を <strong>別タブ</strong>へ開く。<code>pair=1</code> を付けたタブだけが遷移し、呼び出し元は <code>/workspace/starting</code> かダッシュボードに残る。同一タブで遷移させないのは、OpenCode が <code>/</code> へリダイレクトするとダッシュボードが失われ、起動中のワークスペースを止められなくなるため。</li>
   </ul>
@@ -736,7 +736,7 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
       <tr><td>CSRF (全 POST)</td><td>セッション内 <code>csrf</code> と <code>hmac.compare_digest</code>。ログイン・ログアウト・設定保存・ユーザー操作すべて。</td></tr>
       <tr><td>セッション固定化</td><td>ログイン成功時にセッションを破棄して再発行。ログアウト時は DB の OpenCode パスワードを除去。</td></tr>
       <tr><td>Host ヘッダーで pairing トークンを外部へ飛ばす</td><td>サーバー側 pairing は「管理者が宣言したホスト」か「プライベートアドレス / localhost」だけ。宣言値は保存時・使用時に <code>^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$</code> で検証。</td></tr>
-      <tr><td>ワークスペースが portal の Cookie を上書き</td><td>転送する Cookie は名前 <code>opencode_session_&lt;公開ポート&gt;</code> と値 <code>[A-Za-z0-9._-]{1,512}</code> を検証。不一致は拒否。</td></tr>
+      <tr><td>ワークスペースが portal の Cookie を上書き</td><td>旧版向けに転送する Cookie は名前 <code>opencode_session_&lt;公開ポート&gt;</code> と値 <code>[A-Za-z0-9._-]{1,512}</code> を検証。不一致は拒否。2.6+ のフラグメントも <code>#pair=</code> / <code>#token=</code> と <code>[A-Za-z0-9._~-]{1,512}</code> を検証。</td></tr>
       <tr><td>外部モデルへのアクセス</td><td><code>LLM_LOCAL_ONLY=true</code> (既定) で <code>enabled_providers: ["local"]</code>。</td></tr>
       <tr><td>リソース枯渇</td><td>mem / cpus / pids limit、同時起動上限、アイドル停止。</td></tr>
       <tr><td>SQL インジェクション</td><td>全クエリがパラメータ化。DDL に文字列補間なし。</td></tr>
@@ -767,7 +767,7 @@ pytest -q                         # Docker 不要のユニット/統合テスト
     <thead><tr><th>確認項目</th><th>期待</th></tr></thead>
     <tbody>
       <tr><td>ログイン (不正 CSRF)</td><td>400 <code>リクエストが古くなりました。</code></td></tr>
-      <tr><td>pair 応答</td><td>303 + <code>opencode_session_&lt;port&gt;</code> Cookie + <code>/server/…/session/…</code></td></tr>
+      <tr><td>pair 応答</td><td>303 + <code>/?session=&lt;id&gt;#pair=&lt;code&gt;</code>（旧版は <code>opencode_session_&lt;port&gt;</code> Cookie）</td></tr>
       <tr><td>deep link</td><td>200 (ログインダイアログなし)</td></tr>
       <tr><td><code>Host: spoofed.example.com</code> で pair</td><td>303、レスポンス中に当該ホストが現れない</td></tr>
       <tr><td>誤パスワード 11 回目</td><td><code>ログイン試行が多すぎます。1分待ってから再試行してください。</code></td></tr>

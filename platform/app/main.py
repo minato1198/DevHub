@@ -921,12 +921,30 @@ def open_project_session(request: Request, user, workspace, directory: str, titl
     except WorkspaceError as exc:
         log.warning("session link failed for %s (%s): %s", user["username"], directory, exc)
 
+    # OpenCode 2.6+ authenticates the browser through a one-time #pair=<code>
+    # fragment (stored as a localStorage token) instead of a session cookie.
+    # Combine it with the session deep link so one navigation opens the project.
+    # The pairing link is applied inside the workspace container against `host`,
+    # so only trusted hosts (declared, localhost, private) may receive a code.
+    allowed = server_side_pairing_allowed(host, declared)
+    fragment: str | None = None
+    if session_url and allowed:
+        try:
+            fragment = docker_manager.browser_pair_fragment(workspace, host)
+        except WorkspaceError as exc:
+            log.warning("workspace pairing code failed for %s: %s", user["username"], exc)
+        except AttributeError:
+            fragment = None
+    if session_url and fragment:
+        db.touch_project(int(workspace["id"]))
+        db.audit(user["username"], "workspace_pair", directory)
+        target = session_url.split("#", 1)[0] + fragment
+        return RedirectResponse(target, status_code=303)
+
     cookie: tuple[str, str] | None = None
-    if session_url and server_side_pairing_allowed(host, declared):
-        # Mint the OpenCode session cookie here and hand it to the browser, so the
-        # browser never loads an OpenCode page while still unauthenticated: those
-        # requests answer 401 + WWW-Authenticate: Basic and the browser pops a
-        # sign-in dialog for a moment.
+    if session_url and allowed:
+        # Legacy OpenCode (< 2.6): mint the session cookie here and hand it to the
+        # browser so it never loads an OpenCode page while still unauthenticated.
         try:
             cookie = docker_manager.pair_cookie(workspace, host)
         except WorkspaceError as exc:

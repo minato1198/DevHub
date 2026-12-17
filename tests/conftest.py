@@ -226,13 +226,16 @@ class FakeDockerManager:
         return self.container_stats_rows
 
     def pairing_link(self, ws, host):
-        return f"http://{host}:30000"
+        return f"http://{host}:30000/auth/connect/fake-code"
+
+    def browser_pair_fragment(self, ws, host):
+        return "#pair=fake-pair-code"
 
     def pair_cookie(self, ws, host):
         return ("opencode", "cookie-value")
 
     def session_link(self, ws, public_host, session_id):
-        return f"http://{public_host}:30000/session/{session_id}"
+        return f"http://{public_host}:30000/?session={session_id}"
 
     def open_session(self, ws, directory, title):
         self._record("open_session", directory, title)
