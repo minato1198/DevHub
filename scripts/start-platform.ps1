@@ -19,6 +19,15 @@ $root = Split-Path -Parent $PSScriptRoot
 $wslRoot = (& wsl -d $Distro -u dev -e wslpath -a $root).Trim().TrimEnd('/')
 if (-not $wslRoot) { throw "Could not resolve the project path inside WSL." }
 
+# stop-devhub.bat terminates the distro, so give dockerd time to come back.
+$dockerReady = $false
+for ($i = 0; $i -lt 60; $i++) {
+    & wsl -d $Distro -u dev -e docker info *> $null
+    if ($LASTEXITCODE -eq 0) { $dockerReady = $true; break }
+    Start-Sleep -Seconds 1
+}
+if (-not $dockerReady) { throw "Docker daemon is not ready in the $Distro distro." }
+
 $buildFlag = if ($NoBuild) { "" } else { "--build" }
 
 $command = "cd '$wslRoot' && docker compose -f compose.platform.yaml up -d $buildFlag && docker compose -f compose.platform.yaml ps"

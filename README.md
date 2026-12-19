@@ -84,6 +84,13 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
 ブラウザで `http://<Windowsホスト>:8090` を開き、`.env` の管理者アカウントでログインします。
 ユーザー管理画面からユーザーを作成すると、ワークスペースと10ポートが自動割当されます。
 
+### Windows からの起動・停止（bat）
+
+- `scripts\start-devhub.bat`（ダブルクリック可）: WSL を起動してポータルをビルド・起動します。
+  `-NoBuild` を付けると既存イメージのまま起動します。
+- `scripts\stop-devhub.bat`: ポータルと全ワークスペースを停止し、`devhub` WSL を終了します。
+  DB・volume・バックアップは保持されます。
+
 `DEVHUB_ADMIN_PASSWORD` は管理者を新規作成するときだけ使われます。既存の管理者の
 パスワードは管理画面の「ユーザー」から変更してください（`.env` を変えても反映されません）。
 空にした場合、初回起動時にパスワードが生成され `docker logs devhub-portal` に一度だけ出力されます。

@@ -295,7 +295,7 @@ footer .wrap{display:block;padding-bottom:0}
       <tr><td><span class="id">templates/</span></td><td>ホストのディレクトリ (portal に <code>:ro</code> で bind mount)</td><td><code>template.json</code> と starter 一式。portal は起動時に読み込む。</td></tr>
       <tr><td><span class="id">devhub-home-&lt;user&gt;</span></td><td>Docker named volume</td><td><code>/home/dev</code> そのもの。プロジェクトと OpenCode のデータ。</td></tr>
       <tr><td><span class="id">devhub_devhub-portal-data</span></td><td>Docker named volume</td><td><code>/data</code>。<code>portal.db</code> と <code>session-secret</code>。</td></tr>
-      <tr><td>スクリプト</td><td><code>scripts/start-platform.ps1</code>・<code>build-images.sh</code>・<code>devhub-network.ps1</code>・<code>smoke-test.sh</code></td><td>WSL 側の準備、イメージビルド、ファイアウォール規則、統合テスト。</td></tr>
+      <tr><td>スクリプト</td><td><code>scripts/start-platform.ps1</code>・<code>start-devhub.bat</code>・<code>stop-devhub.bat</code>・<code>build-images.sh</code>・<code>devhub-network.ps1</code>・<code>smoke-test.sh</code></td><td>WSL 側の準備、起動・停止、イメージビルド、ファイアウォール規則、統合テスト。</td></tr>
     </tbody>
     </table>
   </div>
@@ -752,7 +752,9 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
 
 <section id="s11">
   <h2><span class="n">11</span>運用と検証</h2>
-  <pre><code>scripts/start-platform.ps1        # WSL 起動 → イメージビルド → compose up → 規則 → 健康確認
+  <pre><code>scripts/start-devhub.bat          # Windows から起動 (start-platform.ps1 を呼ぶ)
+scripts/stop-devhub.bat           # ポータル・全ワークスペース停止 → WSL 終了
+scripts/start-platform.ps1        # WSL 起動 → イメージビルド → compose up → 規則 → 健康確認
 scripts/build-images.sh           # devhub/base → 各テンプレートイメージ
 scripts/devhub-network.ps1        # Hyper-V / 従来ファイアウォール規則 (-Check / -Remove)
 scripts/smoke-test.sh             # 起動→ログイン→CSRF拒否→ワークスペース起動→pair→Cookie→deep link→spoofed Host
