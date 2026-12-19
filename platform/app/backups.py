@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import db
+from . import db, secrets as secret_store
 from .config import settings as cfg
 from .docker_manager import MANAGED_LABEL
 
@@ -458,9 +458,7 @@ def _remove_partial_dirs(parent: Path, keep: Path | None = None) -> None:
 
 def _write_metadata_files(partial: Path) -> None:
     data_dir = Path(cfg.DATA_DIR)
-    secrets_key = data_dir / "secrets-key"
-    meta_keys = Path(cfg.SECRETS_KEY_FILE)
-    key_source = meta_keys if meta_keys.exists() else secrets_key
+    key_source = secret_store.key_path()
     if key_source.exists():
         dest = partial / "secrets-key"
         shutil.copy2(key_source, dest)
@@ -620,6 +618,20 @@ def load_verified_manifest(stamp: str) -> tuple[Path, dict]:
     return directory, manifest
 
 
+def volume_labels(entry) -> dict[str, str]:
+    """Return only string labels from a manifest volume entry."""
+    if not isinstance(entry, dict):
+        return {}
+    raw = entry.get("labels")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
 def restore_volume(app, stamp: str, volume_name: str) -> None:
     """Restore one workspace volume from a verified backup."""
     directory, manifest = load_verified_manifest(stamp)
@@ -636,7 +648,7 @@ def restore_volume(app, stamp: str, volume_name: str) -> None:
         ),
         None,
     )
-    labels = dict((volume_meta or {}).get("labels") or {})
+    labels = volume_labels(volume_meta)
     client = app.state.manager.client
     try:
         client.volumes.get(volume_name)
@@ -718,8 +730,11 @@ def restore_portal_db(app, stamp: str, reload_templates_fn=None) -> None:
             raise BackupError("バックアップの portal.db が壊れています")
         if version is not None and version > db.SCHEMA_VERSION:
             raise BackupError("バックアップのスキーマバージョンが新しすぎます")
-        backup_key = safe_backup_path(directory, "secrets-key")
-        has_key = backup_key is not None and backup_key.is_file()
+        # Only a secrets-key listed in the verified manifest may be applied.
+        has_key = find_manifest_item(manifest, "secrets-key") is not None
+        backup_key = safe_backup_path(directory, "secrets-key") if has_key else None
+        if has_key and (backup_key is None or not backup_key.is_file()):
+            raise BackupError("バックアップの secrets-key が見つかりません")
         if not has_key and _backup_has_git_credentials(temp_db):
             raise BackupError(
                 "secrets-key が無いため Git 認証情報を復号できません。復元を中止しました"
@@ -739,7 +754,7 @@ def restore_portal_db(app, stamp: str, reload_templates_fn=None) -> None:
                 Fernet(raw_key)
             except Exception:
                 raise BackupError("バックアップの secrets-key が不正です") from None
-            current_key = Path(cfg.SECRETS_KEY_FILE)
+            current_key = secret_store.key_path()
             current_key.parent.mkdir(parents=True, exist_ok=True)
             temp_key = current_key.parent / f".{current_key.name}.restore-tmp"
             temp_key.write_bytes(raw_key)

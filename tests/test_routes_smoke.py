@@ -249,6 +249,18 @@ def test_dashboard_with_running_workspace_and_projects(cfg, client, fake_manager
     assert legacy.headers["location"].endswith("/?session=sed-1")
 
 
+def test_session_link_url_encodes_session_id(cfg):
+    from app.docker_manager import DockerManager
+
+    manager = DockerManager(
+        cfg,
+        {"tpl": {"id": "tpl", "ports": [{"name": "OpenCode", "container": 4096, "offset": 0}]}},
+    )
+    ws = {"template_id": "tpl", "base_port": 30000}
+    link = manager.session_link(ws, "192.168.0.63", "ses/1?x#pair=evil")
+    assert link == "http://192.168.0.63:30000/?session=ses%2F1%3Fx%23pair%3Devil"
+
+
 def test_project_ownership_and_unknown_template(cfg, client_factory):
     from conftest import create_user
 

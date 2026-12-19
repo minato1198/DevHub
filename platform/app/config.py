@@ -82,10 +82,43 @@ class Config:
         env = os.environ.get("SESSION_SECRET", "").strip()
         if env:
             return env
-        if self.SECRET_FILE.exists():
-            return self.SECRET_FILE.read_text(encoding="utf-8").strip()
+        path = self.SECRET_FILE
+        if path.exists():
+            existing = path.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+        path.parent.mkdir(parents=True, exist_ok=True)
         secret = secrets.token_urlsafe(48)
-        self.SECRET_FILE.write_text(secret, encoding="utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        try:
+            fd = os.open(str(path), flags, 0o600)
+        except FileExistsError:
+            existing = path.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+            # Empty/corrupt file: replace it atomically below.
+            temp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+            fd = os.open(str(temp), flags, 0o600)
+            try:
+                os.write(fd, secret.encode("ascii"))
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(temp, 0o600)
+            except OSError:
+                pass
+            os.replace(temp, path)
+            return secret
+        try:
+            os.write(fd, secret.encode("ascii"))
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
         return secret
 
 

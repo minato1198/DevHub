@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -1072,7 +1073,8 @@ class DockerManager:
         if target is None:
             raise WorkspaceError("template has no OpenCode port")
         origin = f"http://{public_host}:{target[1]}"
-        return f"{origin}/?session={session_id}"
+        quoted = urllib.parse.quote(str(session_id), safe="")
+        return f"{origin}/?session={quoted}"
 
     # --------------------------------------------------------------------- idle
 

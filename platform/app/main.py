@@ -2520,7 +2520,7 @@ def admin_restore_volume(
             detail="このバックアップに指定の volume は含まれていません。",
             back="/admin/backups",
         )
-    labels = meta.get("labels") or {}
+    labels = backups.volume_labels(meta)
     container_name = labels.get("devhub.workspace")
     if container_name:
         for project in db.list_projects():

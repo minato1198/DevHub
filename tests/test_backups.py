@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -278,6 +279,75 @@ def test_backup_download_route_only_allows_manifest_items(cfg, client):
     page = client.get("/admin/backups")
     assert page.status_code == 200
     assert stamp in page.text
+
+
+def test_volume_labels_filters_untrusted_manifest_values():
+    assert backups.volume_labels({"labels": {"devhub.workspace": "devhub-ws-a"}}) == {
+        "devhub.workspace": "devhub-ws-a"
+    }
+    assert backups.volume_labels({"labels": {"ok": "1", "num": 2, 3: "bad"}}) == {"ok": "1"}
+    assert backups.volume_labels({"labels": ["not", "a", "dict"]}) == {}
+    assert backups.volume_labels("not-a-dict") == {}
+
+
+def test_backup_metadata_uses_resolved_secrets_key_path(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(cfg, "SECRETS_KEY_FILE", Path("keys") / "secrets-key")
+    resolved = Path(cfg.DATA_DIR) / "keys" / "secrets-key"
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    resolved.write_bytes(b"resolved-key")
+    # A stale file at the old default location must not be backed up instead.
+    (Path(cfg.DATA_DIR) / "secrets-key").write_bytes(b"stale-key")
+
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    backups._write_metadata_files(partial)
+    assert (partial / "secrets-key").read_bytes() == b"resolved-key"
+
+
+def test_restore_portal_db_ignores_unmanifested_secrets_key(cfg):
+    from cryptography.fernet import Fernet
+
+    stamp = "20250106T030405Z"
+    directory = Path(cfg.BACKUP_DIR) / stamp
+    directory.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(directory / "portal.db"))
+    conn.execute("CREATE TABLE git_credentials(id INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO git_credentials(id) VALUES (1)")
+    conn.commit()
+    conn.close()
+    db.start_backup_run(stamp, "manual")
+    db.finish_backup_run(stamp, True, size_bytes=1)
+    backups.write_manifest(directory, stamp=stamp, schema_version=db.SCHEMA_VERSION)
+    # A valid key on disk that is not listed in the manifest must not be used.
+    (directory / "secrets-key").write_bytes(Fernet.generate_key())
+
+    with pytest.raises(backups.BackupError, match="secrets-key"):
+        backups.restore_portal_db(None, stamp)
+
+
+def test_restore_portal_db_writes_secrets_key_to_resolved_path(cfg, client, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setattr(cfg, "SECRETS_KEY_FILE", Path("keys") / "secrets-key")
+    key = Fernet.generate_key()
+    stamp = "20250107T030405Z"
+    directory = Path(cfg.BACKUP_DIR) / stamp
+    directory.mkdir(parents=True, exist_ok=True)
+    backups.snapshot_sqlite(Path(cfg.DB_PATH), directory / "portal.db")
+    (directory / "secrets-key").write_bytes(key)
+    (directory / "secrets-key").chmod(0o600)
+    db.start_backup_run(stamp, "manual")
+    db.finish_backup_run(stamp, True, size_bytes=1)
+    backups.write_manifest(directory, stamp=stamp, schema_version=db.SCHEMA_VERSION)
+    # Pre-restore safety backup is exercised elsewhere; stub it for this check.
+    monkeypatch.setattr(backups, "run_backup", lambda app, trigger: stamp)
+
+    backups.restore_portal_db(client.app, stamp)
+
+    target = Path(cfg.DATA_DIR) / "keys" / "secrets-key"
+    assert target.read_bytes().strip() == key
+    if os.name != "nt":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
 def test_restore_portal_db_rejects_bad_backups_before_docker(cfg, client):

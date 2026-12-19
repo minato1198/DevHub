@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import stat
+
 import pytest
 
 from app import auth, db, main
@@ -18,6 +21,25 @@ def test_password_hash_and_verify():
     assert not auth.verify_password("correct horse battery", "not-a-hash")
     assert not auth.verify_password("correct horse battery", "md5$00$00")
     assert auth.hash_password("correct horse battery") != hashed  # random salt
+
+
+def test_session_secret_file_is_private_and_repaired(cfg, tmp_path, monkeypatch):
+    monkeypatch.delenv("SESSION_SECRET", raising=False)
+    secret_file = tmp_path / "session-secret"
+    monkeypatch.setattr(cfg, "SECRET_FILE", secret_file)
+
+    first = cfg.session_secret()
+    assert len(first) >= 32
+    assert secret_file.read_text(encoding="utf-8").strip() == first
+    if os.name != "nt":
+        assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
+    assert cfg.session_secret() == first
+
+    # An empty file is replaced instead of becoming a blank signing key.
+    secret_file.write_text("", encoding="utf-8")
+    repaired = cfg.session_secret()
+    assert repaired
+    assert secret_file.read_text(encoding="utf-8").strip() == repaired
 
 
 def test_username_and_password_validation():
