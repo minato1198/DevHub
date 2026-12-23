@@ -169,6 +169,12 @@ class FakeDockerManager:
             raise self.sync_error
         return self.sync_result
 
+    def sync_skills(self, ws, skills_payload):
+        self._record("sync_skills", ws, skills_payload)
+        if self.sync_error:
+            raise self.sync_error
+        return self.sync_result
+
     def project_directory(self, project):
         slug = project["slug"] if not isinstance(project, dict) or "slug" in project.keys() else ""
         if slug == "default":

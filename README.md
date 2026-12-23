@@ -30,6 +30,7 @@ Windows Server
 | 認証 | ポータル独自アカウント（scrypt + セッションCookie）。社内LANのみ |
 | アカウント | `/account` で表示名とパスワードを変更。パスワード変更・管理者リセットで `session_version` が上がり、他の既存セッションは失効（操作中のセッションは継続） |
 | Git 認証 | `/account/git` でホスト別に PAT / パスフレーズなし SSH 秘密鍵を登録。Fernet 暗号化で DB 保存し、稼働中コンテナへ再作成なしで exec 同期。GitHub は `gh` CLI で `gh pr create` 可 |
+| 共有スキル | 管理者が `/admin/skills` で OpenCode の `SKILL.md` と補助ファイルを管理（ZIP 取込可）。ユーザーは `/account/skills` で使うスキルを選択し、`~/.config/opencode/skills/<slug>/` へ同期 |
 | モデル | `local/qwen3.8-flash-next-iq3_xxs`（Qwen3.8 Flash Next, 131072 ctx / 32000 out, 推論・画像入力対応） |
 | OpenCode | 各コンテナで `opencode serve --hostname 0.0.0.0 --port 4096 --service` |
 | 自動ログイン | ポータルが `opencode pair --url http://<host>:<port>` で1回限りのコードを発行し、`/?session=<id>#pair=<code>` へリダイレクト。OpenCode 2.6+ の Web UI はコードを localStorage のサインイントークンに交換し、`/home/dev/workspace` のセッションを直接開く |
@@ -151,13 +152,13 @@ wsl -d devhub -u dev -- bash -lc "cd /mnt/c/Users/<user>/dev/sandbox-build && ba
 
 - ポータルを再ビルドして起動し直します（`.\scripts\start-platform.ps1`）。
   依存に `cryptography` が追加されています。
-- `base` イメージに `gh` CLI と `devhub-git-sync.py` が追加されたため、
+- `base` イメージに `gh` CLI と `devhub-git-sync.py`・`devhub-skills-sync.py` が追加されたため、
   `scripts/build-images.sh` で base と全テンプレートを再ビルドしてください
   （既存コンテナは次回起動時に新しいイメージへ再作成されます）。
 - DB は起動時に冪等に自動移行します（v4 → v5 `git_credentials` → v6 `backup_runs`
-  → v7 `users.session_version` → v8 `notify_deliveries`）。v7 適用後は既存セッションが
+  → v7 `users.session_version` → v8 `notify_deliveries` → v9 `skills` / `skill_files` / `user_skills`）。v7 適用後は既存セッションが
   `session_version` を持たないため、**全ユーザーが一度再ログイン**します。
-  v5/v6/v8 は追加テーブルのみでダウンタイムはありません。
+  v5/v6/v8/v9 は追加テーブルのみでダウンタイムはありません。
 - バックアップ機能は既定で有効です（24 時間ごと・保持 7 件）。`devhub/base:latest`
   を helper コンテナに使うので、base イメージを削除しないでください。
 
@@ -328,6 +329,24 @@ nat モードでも外向き通信は通りますが、LLM 側のファイアウ
 - GitHub ホスト（`github.com` / `*.github.com`）に PAT を登録すると `gh` CLI が認証済みになり、ワークスペース内で `gh pr create` が使えます（`gh auth status` で確認）。`gh` は `base/Dockerfile` に固定バージョン v2.108.0・SHA256 検証で導入しています。`base` 更新後は `scripts/build-images.sh` で全イメージを再ビルドしてください。
 - 監査ログには `git_credential_save` / `git_credential_delete`（ホスト名・種別のみ）を記録します。
 
+## 共有スキル (OpenCode)
+
+管理者が DevHub 側で共有スキルを管理し、各ユーザーは自分のアカウントで使うスキルを選べます。OpenCode はグローバル探索先 `~/.config/opencode/skills` を自動で読むため、`opencode.json` の変更は不要です。
+
+- **管理者 (`/admin/skills`)**:
+  - 新しいスキルを作成・編集・削除できます。スキル ID は 1〜64 文字の小文字英数字とハイフン（先頭・末尾は英数字、作成後は変更不可）、表示名は 80 文字以内、説明は 500 文字以内、本文は Markdown で最大 256 KiB です。`SKILL.md` の frontmatter (`name` / `description`) は保存時に自動生成されます。
+  - **ZIP 取込**で、1 つのスキルディレクトリ（`SKILL.md` と任意の `scripts/`・`references/` など）をまとめて追加・更新できます。UTF-8 テキストのみ、ZIP は 2 MiB まで（展開後も 2 MiB まで）、補助ファイルは `SKILL.md` とは別に最大 64 個・1 ファイル 256 KiB・合計 1 MiB までです。スキル ID 欄が空なら ZIP 内のフォルダ名を使います（ZIP 直下に `SKILL.md` がある場合やフォルダ名がスキル ID 形式でない場合は ID 指定が必要）。同じ ID がある場合は本文と補助ファイルを ZIP の内容で置き換えます。パストラバーサル・絶対パス・バックスラッシュ・シンボリックリンク・暗号化 ZIP・バイナリ（非 UTF-8）は拒否し、`.DS_Store` などの隠しファイルと `__MACOSX` は無視します。
+  - 保存・削除は、そのスキルを有効にしているユーザーの稼働中コンテナへ即時同期します（停止中は次回起動時）。監査ログには `skill_create` / `skill_update` / `skill_import_create` / `skill_import_update` / `skill_delete` を残します。
+- **ユーザー (`/account/skills`)**:
+  - 共有スキルの一覧から使うものをチェックボックスで選びます。新規ユーザーおよび未設定ユーザーは全スキルが既定で有効です。選択はユーザーごとに独立して DB (`user_skills`) に保存されます。
+  - 保存時に稼働中コンテナへ即時同期し、停止中は次回起動時に同期します。監査ログには `skills_update`（有効数とスキル ID）を残します。
+- **コンテナ内の配置**:
+  - 有効なスキルを `~/.config/opencode/skills/<slug>/SKILL.md` と補助ファイルへ配置します。`scripts/*.sh` などスクリプト系拡張子（`.sh` / `.bash` / `.py` / `.js` / `.mjs` / `.cjs` / `.ts`）は実行可能 mode 0755、それ以外は 0644、ディレクトリは 0755 です。
+  - 同期スクリプト `base/devhub-skills-sync.py`（コンテナ内 `/usr/local/lib/devhub/skills_sync.py`）は、`.devhub-managed` マーカーのあるディレクトリだけを置換・削除します。ユーザーがコンテナ内で自分で作ったスキルディレクトリやファイルは保持します。同じ ID の未管理ディレクトリがある場合は上書きせずエラーにします。
+  - ペイロードは既存の Git 認証同期と同様に `put_archive` の一時ファイル（mode 0600）経由で渡し、argv や環境変数には出しません。
+  - OpenCode は起動中でも `~/.config/opencode/skills` の変更を自動で認識します。反映されない場合は `opencode reload` または OpenCode / ワークスペースの再起動で再読み込みしてください。
+- `base` イメージ更新後は `scripts/build-images.sh` で再ビルドしてください。DB はスキーマ v9 で `skills` / `skill_files` / `user_skills` テーブルを追加します（既存 DB からは起動時に自動移行）。
+
 ## アカウントとセッション
 
 - `/account`（ナビ「アカウント」）で表示名（strip 後 1〜60 文字、制御文字禁止）とパスワードを変更できます。パスワード変更には現在のパスワード確認、10〜200 文字、現在と異なる値、確認欄との一致が必要です。
@@ -484,13 +503,13 @@ pytest -q tests/test_health.py
 ```
 
 - テストは一時 DB・一時テンプレート・一時 HOME を使い、実データディレクトリや Docker を触りません。時刻・ポート・ファイル permission は差し替えまたはプラットフォーム判定で固定し、`time.sleep` に依存しません。
-- カバー範囲: DB 初期化・移行・FK・ポート割当（`test_db.py`）、認証・CSRF・セッション失効（`test_auth_sessions.py`）、テンプレート検証・管理 UI（`test_templates_repo.py`）、暗号化・Git 認証・同期スクリプト（`test_git_credentials.py`）、tar インポート検証（`test_import_validation.py`）、バックアップ純粋ロジック（`test_backups.py`）、ヘルスチェック・メトリクス（`test_health.py`）、署名付き Webhook のローカル HTTP サーバー検証（`test_notifications.py`）、プロジェクト改名（`test_project_rename.py`）、主要ルートのスモーク（`test_routes_smoke.py`）。
-- 新しいロジックは `platform/app` の純粋関数（`secrets.py`, `git_auth.py`, `backups.py`, `health.py`, `notifier.py`, `templates_repo.py` など）に切り出してテストを追加する方針です。Docker 実機が必要な確認は従来どおり WSL 上の E2E `bash scripts/smoke-test.sh` が担当します。
-- CI は `.github/workflows/tests.yml` が `push` / `pull_request` で `ubuntu-latest` + Python 3.12 を使い、`pip install -r platform/requirements-dev.txt` → `python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py` → `bash -n scripts/*.sh` → `pytest -q` を実行します（Docker サービスは不使用）。
+- カバー範囲: DB 初期化・移行・FK・ポート割当（`test_db.py`）、認証・CSRF・セッション失効（`test_auth_sessions.py`）、テンプレート検証・管理 UI（`test_templates_repo.py`）、暗号化・Git 認証・同期スクリプト（`test_git_credentials.py`）、共有スキルの検証・ZIP 取込・管理/選択 UI・同期スクリプト（`test_skills.py`）、tar インポート検証（`test_import_validation.py`）、バックアップ純粋ロジック（`test_backups.py`）、ヘルスチェック・メトリクス（`test_health.py`）、署名付き Webhook のローカル HTTP サーバー検証（`test_notifications.py`）、プロジェクト改名（`test_project_rename.py`）、主要ルートのスモーク（`test_routes_smoke.py`）。
+- 新しいロジックは `platform/app` の純粋関数（`secrets.py`, `git_auth.py`, `skills.py`, `backups.py`, `health.py`, `notifier.py`, `templates_repo.py` など）に切り出してテストを追加する方針です。Docker 実機が必要な確認は従来どおり WSL 上の E2E `bash scripts/smoke-test.sh` が担当します。
+- CI は `.github/workflows/tests.yml` が `push` / `pull_request` で `ubuntu-latest` + Python 3.12 を使い、`pip install -r platform/requirements-dev.txt` → `python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py base/devhub-skills-sync.py` → `bash -n scripts/*.sh` → `pytest -q` を実行します（Docker サービスは不使用）。
 - ローカルでの構文チェックも同じコマンドで行えます:
 
 ```powershell
-python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py
+python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py base/devhub-skills-sync.py
 bash -n scripts/*.sh
 ```
 
@@ -545,6 +564,7 @@ curl.exe -H "Authorization: Bearer <token>" http://localhost:8090/metrics
 - ログインは CSRF トークン必須、さらにユーザー名 + クライアントIPごとに 60秒中10回まで
   （超過時は 1分待ってから再試行）。失敗は `audit` に残ります。パスワード変更・管理者リセット時は `session_version` を上げて既存セッションを失効させます。
 - Git 認証情報は Fernet 暗号化して DB に保存し、暗号化鍵は `/data/secrets-key`（mode 0600）に置きます。平文は UI・監査ログ・アプリログ・コンテナ env・argv・構成指紋に出しません。鍵と DB はセットでバックアップしてください。
+- 共有スキルは管理者のみ作成・ZIP 取込・削除でき、スキル ID・補助パス・frontmatter・サイズを検証します。ZIP のパストラバーサル・絶対パス・シンボリックリンク・隠しファイルを拒否し、コンテナ同期では `.devhub-managed` ディレクトリだけを置換・削除してユーザー作成分を守ります。
 - バックアップディレクトリは mode 700、各ファイルは mode 600 で、ダウンロード・復元は管理者のみです。バックアップには `secrets-key` と `portal.db` が含まれるため、取り扱いはポータルデータ volume と同等にしてください。
 - Webhook は秘密設定時に HMAC-SHA256 署名（`timestamp.body`）を付け、最大 5 回のバックオフ再試行後に `dead` とします。URL・秘密は画面・監査ログ・アプリログ・エラー文字列に記録しません。
 - `/metrics` は `DEVHUB_METRICS_TOKEN` 未設定なら 404、トークン不一致は 401 です。設定時も LAN 内の監視系以外に公開しないでください。
@@ -582,6 +602,7 @@ curl.exe -H "Authorization: Bearer <token>" http://localhost:8090/metrics
 | ディスク不足 | `docker system df`、未使用イメージ/volume を整理。`C:\WSL\devhub\ext4.vhdx` の実サイズを確認 |
 | ログインしたのに「セッションの有効期限が切れました」と出る | パスワード変更・管理者リセット・v7 移行でセッションが失効しています。再ログインしてください |
 | Git 認証を登録したのにワークスペースで使えない | ワークスペースを起動中か確認。停止中は次回起動時に同期されます。稼働中なら保存し直すか再起動してください。`base` 再ビルド後にコンテナが再作成されたか、`gh --version` / `gh auth status` も確認 |
+| 共有スキルが OpenCode に出ない | `/account/skills` で有効になっているか確認。稼働中なら保存し直すか OpenCode を再読み込み/再起動してください。`base` 再ビルド後にコンテナが再作成されたか、`~/.config/opencode/skills/<id>/SKILL.md` と `/usr/local/lib/devhub/skills_sync.py` の存在も確認 |
 | バックアップが失敗する | `/admin/backups` の error を確認。`devhub/base:latest` があるか、空き容量が 512MiB 以上か、ポータルデータ volume の mount を特定できるかを確認 |
 | バックアップから復元できない | manifest の sha256 検証に失敗していないか確認。ポータル DB の復元は stamp の完全一致が必要。Git 認証情報があるバックアップに `secrets-key` が無い場合は復元できません |
 | `/metrics` が 404 / 401 になる | 404 は `DEVHUB_METRICS_TOKEN` 未設定、401 は `Authorization: Bearer <token>` の不一致です。`.env` 変更後は portal を再起動してください |

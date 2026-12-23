@@ -24,7 +24,8 @@ from .config import settings as cfg
 # v6: backup_runs table and backup settings (plan 10).
 # v7: users.session_version for session invalidation (plan 13).
 # v8: notify_deliveries table for signed/retried webhooks (plan 14).
-SCHEMA_VERSION = 8
+# v9: shared OpenCode skills (skills, skill_files, user_skills).
+SCHEMA_VERSION = 9
 
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 
@@ -172,6 +173,28 @@ CREATE TABLE IF NOT EXISTS notify_deliveries (
 );
 CREATE INDEX IF NOT EXISTS notify_deliveries_due
     ON notify_deliveries(status, next_attempt_at);
+CREATE TABLE IF NOT EXISTS skills (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_files (
+    skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    path     TEXT NOT NULL,
+    content  TEXT NOT NULL,
+    PRIMARY KEY (skill_id, path)
+);
+CREATE TABLE IF NOT EXISTS user_skills (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    skill_id   INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, skill_id)
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -1147,6 +1170,176 @@ def template_usage(template_id: str) -> int:
             "SELECT COUNT(*) AS n FROM projects WHERE template_id = ?", (template_id,)
         ).fetchone()
     return int(row["n"])
+
+
+# ------------------------------------------------------------- shared skills
+
+
+def list_skills() -> list[sqlite3.Row]:
+    with connect() as conn:
+        return conn.execute(
+            """SELECT s.*,
+                      (SELECT COUNT(*) FROM skill_files f WHERE f.skill_id = s.id) AS file_count
+               FROM skills s ORDER BY s.slug"""
+        ).fetchall()
+
+
+def get_skill(skill_id: int) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+
+
+def get_skill_by_slug(slug: str) -> sqlite3.Row | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM skills WHERE slug = ?", (slug,)
+        ).fetchone()
+
+
+def list_skill_files(skill_id: int) -> list[sqlite3.Row]:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT path, content FROM skill_files WHERE skill_id = ? ORDER BY path",
+            (skill_id,),
+        ).fetchall()
+
+
+def _replace_skill_files(
+    conn: sqlite3.Connection, skill_id: int, files: dict[str, str] | None
+) -> None:
+    if files is None:
+        return
+    conn.execute("DELETE FROM skill_files WHERE skill_id = ?", (skill_id,))
+    for path in sorted(files):
+        conn.execute(
+            "INSERT INTO skill_files(skill_id, path, content) VALUES(?, ?, ?)",
+            (skill_id, path, files[path]),
+        )
+
+
+def create_skill(
+    slug: str,
+    name: str,
+    description: str,
+    body: str,
+    files: dict[str, str] | None = None,
+) -> int:
+    now = now_iso()
+    with connect() as conn:
+        cursor = conn.execute(
+            """INSERT INTO skills(slug, name, description, body, created_at, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?)""",
+            (slug, name, description, body, now, now),
+        )
+        skill_id = int(cursor.lastrowid)
+        _replace_skill_files(conn, skill_id, files)
+        return skill_id
+
+
+def update_skill(
+    skill_id: int,
+    name: str,
+    description: str,
+    body: str,
+    *,
+    files: dict[str, str] | None = None,
+    replace_files: bool = False,
+) -> bool:
+    with connect() as conn:
+        cursor = conn.execute(
+            """UPDATE skills SET name = ?, description = ?, body = ?, updated_at = ?
+               WHERE id = ?""",
+            (name, description, body, now_iso(), skill_id),
+        )
+        if cursor.rowcount == 0:
+            return False
+        if replace_files:
+            _replace_skill_files(conn, skill_id, files or {})
+        return True
+
+
+def delete_skill(skill_id: int) -> bool:
+    with connect() as conn:
+        cursor = conn.execute("DELETE FROM skills WHERE id = ?", (skill_id,))
+        return cursor.rowcount > 0
+
+
+def list_skills_for_user(user_id: int) -> list[sqlite3.Row]:
+    """Every shared skill with this user's enabled flag (default enabled)."""
+    with connect() as conn:
+        return conn.execute(
+            """SELECT s.*,
+                      (SELECT COUNT(*) FROM skill_files f WHERE f.skill_id = s.id) AS file_count,
+                      COALESCE(us.enabled, 1) AS enabled
+               FROM skills s
+               LEFT JOIN user_skills us
+                      ON us.skill_id = s.id AND us.user_id = ?
+               ORDER BY s.slug""",
+            (user_id,),
+        ).fetchall()
+
+
+def list_enabled_skills_for_sync(user_id: int) -> list[dict]:
+    """Enabled skills for one user with their supporting files."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT s.id, s.slug, s.name, s.description, s.body
+               FROM skills s
+               LEFT JOIN user_skills us
+                      ON us.skill_id = s.id AND us.user_id = ?
+               WHERE COALESCE(us.enabled, 1) = 1
+               ORDER BY s.slug""",
+            (user_id,),
+        ).fetchall()
+        result = []
+        for row in rows:
+            files = conn.execute(
+                "SELECT path, content FROM skill_files WHERE skill_id = ? ORDER BY path",
+                (row["id"],),
+            ).fetchall()
+            result.append(
+                {
+                    "slug": row["slug"],
+                    "name": row["name"],
+                    "description": row["description"],
+                    "body": row["body"],
+                    "files": [{"path": f["path"], "content": f["content"]} for f in files],
+                }
+            )
+        return result
+
+
+def set_user_skills(user_id: int, enabled_slugs: set[str] | list[str]) -> int:
+    """Persist the user's selection. Unselected skills stay disabled."""
+    selected = set(enabled_slugs)
+    now = now_iso()
+    with connect() as conn:
+        rows = conn.execute("SELECT id, slug FROM skills ORDER BY id").fetchall()
+        conn.execute("DELETE FROM user_skills WHERE user_id = ?", (user_id,))
+        enabled_count = 0
+        for row in rows:
+            enabled = 1 if row["slug"] in selected else 0
+            enabled_count += enabled
+            conn.execute(
+                """INSERT INTO user_skills(user_id, skill_id, enabled, updated_at)
+                   VALUES(?, ?, ?, ?)""",
+                (user_id, row["id"], enabled, now),
+            )
+        return enabled_count
+
+
+def list_users_for_skill(skill_id: int) -> list[int]:
+    """User IDs that currently have this skill enabled (default enabled)."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT u.id FROM users u
+               LEFT JOIN user_skills us
+                      ON us.user_id = u.id AND us.skill_id = ?
+               WHERE COALESCE(us.enabled, 1) = 1
+               ORDER BY u.id""",
+            (skill_id,),
+        ).fetchall()
+        return [int(row["id"]) for row in rows]
 
 
 def _audit(conn: sqlite3.Connection, actor: str, action: str, detail: str) -> None:

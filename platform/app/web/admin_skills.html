@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}共有スキル管理 · DevHub{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>共有スキル管理</h1>
+    <p class="muted">OpenCode の共有スキル (<code>SKILL.md</code>) を管理します。追加・更新・削除は各ユーザーのワークスペース起動中なら即座に反映され、停止中なら次回起動時に反映されます。</p>
+  </div>
+  <span class="badge off">{{ skill_rows|length }} スキル</span>
+</div>
+
+{% if form_error %}
+<div class="flash err">{{ form_error }}</div>
+{% endif %}
+
+<section class="card">
+  <h2>スキル一覧</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>スキル ID</th><th>名前・説明</th><th>補助ファイル</th><th>更新</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for s in skill_rows %}
+        <tr>
+          <td><code>{{ s.slug }}</code></td>
+          <td>
+            <strong>{{ s.name }}</strong>
+            <div class="muted small">{{ s.description }}</div>
+          </td>
+          <td class="small muted">{{ s.file_count }} 個</td>
+          <td class="small muted">{{ s.updated_at }}</td>
+          <td class="actions-cell">
+            <a class="ghost small-btn" href="/admin/skills?editing={{ s.id }}">編集</a>
+            <form method="post" action="/admin/skills/{{ s.id }}/delete" class="inline"
+                  onsubmit="return confirm('スキル {{ s.slug }} を削除しますか?');">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="ghost small-btn danger">削除</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="5" class="muted">まだ共有スキルがありません。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="hint">スキルは <code>~/.config/opencode/skills/&lt;スキル ID&gt;/SKILL.md</code> として配置されます。OpenCode は frontmatter の <code>name</code> と <code>description</code> を読み、必要に応じて本文や補助ファイルを参照します。</p>
+  {% if not editing and not creating %}
+  <div class="actions">
+    <a class="primary" href="/admin/skills?editing=new">新しいスキル</a>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>ZIP から追加・更新</h2>
+  <p class="hint">1 つのスキルディレクトリ (<code>SKILL.md</code> と任意の <code>scripts/</code>・<code>references/</code> など) をまとめた ZIP をアップロードします。UTF-8 テキストのみ、ZIP は 2 MiB まで。同じスキル ID がある場合は本文と補助ファイルを ZIP の内容で置き換えます。</p>
+  <form method="post" action="/admin/skills/import" enctype="multipart/form-data" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="form-grid">
+      <label>ZIP ファイル
+        <input type="file" name="file" accept=".zip,application/zip" required>
+      </label>
+      <label>スキル ID (任意・空なら ZIP のフォルダ名から決定)
+        <input type="text" name="slug" placeholder="git-release" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64">
+      </label>
+    </div>
+    <div><button type="submit" class="primary">ZIP を取り込む</button></div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>{{ 'スキルを追加' if creating else ('スキルを編集' if editing else '追加・編集') }}</h2>
+  {% if editing or creating %}
+  <form method="post" action="/admin/skills" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="skill_id" value="{{ editing.id if editing else '' }}">
+    <div class="form-grid">
+      <label>スキル ID (英小文字・数字・ハイフン、1〜64 文字。作成後は変更不可)
+        <input type="text" name="slug" value="{{ form.slug }}" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="64" required {{ 'readonly' if editing else '' }}>
+      </label>
+      <label>表示名 (frontmatter の name・80 文字以内)
+        <input type="text" name="name" value="{{ form.name }}" maxlength="80" required>
+      </label>
+    </div>
+    <label>説明 (frontmatter の description・500 文字以内)
+      <input type="text" name="description" value="{{ form.description }}" maxlength="500" required>
+    </label>
+    <label>本文 (Markdown・最大 256 KiB)
+      <textarea name="body" rows="18" required>{{ form.body }}</textarea>
+    </label>
+    {% if editing and skill_files %}
+    <div class="small muted">登録済みの補助ファイル:
+      {% for f in skill_files %}<code>{{ f.path }}</code>{% if not loop.last %} ・ {% endif %}{% endfor %}
+    </div>
+    {% endif %}
+    <p class="hint">補助ファイル (scripts / references など) は「ZIP から追加・更新」で登録・置き換えできます。ここで保存しても既存の補助ファイルは維持されます。</p>
+    <div class="actions">
+      <button type="submit" class="primary">保存</button>
+      <a class="ghost small-btn" href="/admin/skills">キャンセル</a>
+    </div>
+  </form>
+  {% else %}
+  <p class="muted">一覧の「編集」を選ぶか、新しいスキルを追加してください。</p>
+  {% endif %}
+</section>
+{% endblock %}

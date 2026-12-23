@@ -39,6 +39,7 @@ RUN userdel -r ubuntu 2>/dev/null || true \
 
 COPY configure.py /usr/local/lib/devhub/configure.py
 COPY devhub-git-sync.py /usr/local/lib/devhub/git_sync.py
+COPY devhub-skills-sync.py /usr/local/lib/devhub/skills_sync.py
 COPY devhub-port /usr/local/bin/devhub-port
 COPY start.sh /usr/local/bin/devhub-start
 COPY start-dev.sh /usr/local/bin/devhub-start-dev

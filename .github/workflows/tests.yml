@@ -19,7 +19,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r platform/requirements-dev.txt
       - name: Compile check
-        run: python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py
+        run: python -m compileall -q platform/app base/configure.py base/devhub-git-sync.py base/devhub-skills-sync.py
       - name: Shell syntax check
         run: bash -n scripts/*.sh
       - name: Run tests

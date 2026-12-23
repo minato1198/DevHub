@@ -248,6 +248,8 @@ def main() -> None:
     home = Path(os.environ.get("HOME", "/home/dev"))
     config_dir = home / ".config" / "opencode"
     config_dir.mkdir(parents=True, exist_ok=True)
+    # Global skill discovery path: portal-managed shared skills are synced here.
+    (config_dir / "skills").mkdir(parents=True, exist_ok=True)
     config_path = config_dir / "opencode.json"
     workspace = home / "workspace"
 

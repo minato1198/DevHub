@@ -98,11 +98,13 @@ def test_project_create_and_env_mask(cfg, client, fake_manager):
 
 def test_account_pages_render(cfg, client):
     login_ok(client)
-    for path in ("/account", "/account/git"):
+    for path in ("/account", "/account/git", "/account/skills"):
         response = client.get(path)
         assert response.status_code == 200, path
     account = client.get("/account")
     assert "admin" in account.text
+    skills_page = client.get("/account/skills")
+    assert "スキル" in skills_page.text
     git_page = client.get("/account/git")
     assert "Personal Access Token" in git_page.text
     assert "まだ登録されていません" in git_page.text
@@ -118,6 +120,7 @@ def test_admin_pages_render(cfg, client):
         "/admin/users",
         "/admin/settings",
         "/admin/templates",
+        "/admin/skills",
         "/admin/audit",
         "/admin/resources",
         "/admin/backups",

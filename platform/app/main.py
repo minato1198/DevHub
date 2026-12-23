@@ -28,7 +28,7 @@ from fastapi.templating import Jinja2Templates
 from docker.errors import DockerException, NotFound
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import auth, backups, db, git_auth, health, notifier
+from . import auth, backups, db, git_auth, health, notifier, skills
 from . import secrets as secret_store
 from .config import settings as cfg
 from .docker_manager import (
@@ -549,6 +549,41 @@ def sync_user_git_credentials(app: FastAPI, user_id: int, *, configure: bool = T
     return ok
 
 
+def sync_user_skills(app: FastAPI, user_id: int) -> bool:
+    """Push one user's enabled shared skills into their running container."""
+    workspace = db.get_default_project(user_id)
+    if not workspace:
+        return True
+    docker_manager = app.state.manager
+    try:
+        status = docker_manager.status(workspace)
+    except Exception:
+        return False
+    if status != "running":
+        return False
+    try:
+        rows = db.list_enabled_skills_for_sync(user_id)
+        payload = skills.build_sync_payload(rows)
+    except Exception:
+        log.warning("skills payload build failed for user %s", user_id)
+        return False
+    try:
+        result = docker_manager.sync_skills(workspace, payload)
+        return True if result is None else bool(result)
+    except Exception:
+        log.warning("skills sync failed for user %s", user_id)
+        return False
+
+
+def sync_all_users_skills(app: FastAPI) -> None:
+    """Best-effort refresh of every running user workspace after skill changes."""
+    for row in db.list_users():
+        try:
+            sync_user_skills(app, int(row["id"]))
+        except Exception:
+            log.warning("skills sync failed for user %s", row["id"])
+
+
 def _git_credential_rows(user_id: int) -> list[dict]:
     rows = []
     for row in db.list_git_credentials(user_id):
@@ -735,6 +770,48 @@ def account_git_delete(request: Request, credential_id: int, csrf: str = Form(""
     )
 
 
+# ------------------------------------------------------------ user skills
+
+
+@app.get("/account/skills", response_class=HTMLResponse)
+def account_skills_page(request: Request):
+    user = require_user(request)
+    rows = db.list_skills_for_user(int(user["id"]))
+    return render(
+        request,
+        "account_skills.html",
+        skill_rows=rows,
+        enabled_count=sum(1 for row in rows if row["enabled"]),
+    )
+
+
+@app.post("/account/skills")
+def account_skills_save(
+    request: Request,
+    enabled: list[str] = Form(default=[]),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    user = require_user(request)
+    uid = int(user["id"])
+    known = {row["slug"] for row in db.list_skills()}
+    selected = {slug for slug in enabled if slug in known}
+    count = db.set_user_skills(uid, selected)
+    db.audit(
+        user["username"],
+        "skills_update",
+        f"enabled={count} slugs={','.join(sorted(selected))[:300]}",
+    )
+    synced = sync_user_skills(request.app, uid)
+    if synced:
+        msg_text = "スキルの選択を保存し、ワークスペースへ反映しました"
+    else:
+        msg_text = "スキルの選択を保存しました。ワークスペースが停止中または同期に失敗したため、次回起動時に反映されます"
+    return RedirectResponse(
+        f"/account/skills?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
 # -------------------------------------------------------------------- dashboard
 
 
@@ -844,6 +921,7 @@ def provision_projects(request: Request, workspace) -> None:
         for project in db.list_projects(int(workspace["user_id"])):
             docker_manager.provision_project(workspace, project)
         sync_user_git_credentials(request.app, int(workspace["user_id"]), configure=False)
+        sync_user_skills(request.app, int(workspace["user_id"]))
         docker_manager.run_configure(workspace)
     except Exception as exc:  # logged only: the container itself is up
         log.warning("project provisioning failed for %s: %s", workspace["container_name"], exc)
@@ -2009,6 +2087,193 @@ def admin_delete_template(request: Request, template_id: str, csrf: str = Form("
     )
 
 
+def _render_admin_skills(
+    request: Request,
+    *,
+    editing=None,
+    creating: bool = False,
+    form_error: str = "",
+    form: dict | None = None,
+):
+    if form is None:
+        form = {
+            "slug": editing["slug"] if editing else "",
+            "name": editing["name"] if editing else "",
+            "description": editing["description"] if editing else "",
+            "body": editing["body"] if editing else "",
+        }
+    return render(
+        request,
+        "admin_skills.html",
+        skill_rows=db.list_skills(),
+        editing=editing,
+        creating=creating,
+        form_error=form_error,
+        form=form,
+        skill_files=db.list_skill_files(int(editing["id"])) if editing else [],
+    )
+
+
+@app.get("/admin/skills", response_class=HTMLResponse)
+def admin_skills(request: Request, editing: str = ""):
+    require_admin(request)
+    creating = editing == "new"
+    row = None
+    if editing and not creating:
+        try:
+            skill_id = int(editing)
+        except ValueError:
+            raise HTTPException(status_code=404)
+        row = db.get_skill(skill_id)
+        if row is None:
+            raise HTTPException(status_code=404)
+    return _render_admin_skills(request, editing=row, creating=creating)
+
+
+@app.post("/admin/skills")
+def admin_skills_save(
+    request: Request,
+    skill_id: str = Form(""),
+    slug: str = Form(""),
+    name: str = Form(""),
+    description: str = Form(""),
+    body: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    form = {
+        "slug": slug,
+        "name": name,
+        "description": description,
+        "body": body,
+    }
+    existing = None
+    if skill_id.strip():
+        try:
+            existing_id = int(skill_id.strip())
+        except ValueError:
+            raise HTTPException(status_code=404)
+        existing = db.get_skill(existing_id)
+        if existing is None:
+            raise HTTPException(status_code=404)
+        form["slug"] = existing["slug"]
+    try:
+        if existing is None:
+            slug_value = skills.validate_skill_id(slug)
+        else:
+            slug_value = existing["slug"]
+        name_value, description_value = skills.validate_metadata(name, description)
+        body_value = skills.validate_body(body)
+    except skills.SkillValidationError as exc:
+        return _render_admin_skills(
+            request,
+            editing=existing,
+            creating=existing is None,
+            form_error=str(exc),
+            form=form,
+        )
+
+    if existing is None:
+        try:
+            db.create_skill(slug_value, name_value, description_value, body_value)
+        except sqlite3.IntegrityError:
+            return _render_admin_skills(
+                request,
+                creating=True,
+                form_error=f"スキル ID {slug_value} は既に使われています",
+                form=form,
+            )
+        action = "skill_create"
+        msg_text = f"スキル {slug_value} を追加しました"
+    else:
+        db.update_skill(
+            int(existing["id"]), name_value, description_value, body_value
+        )
+        action = "skill_update"
+        msg_text = f"スキル {slug_value} を保存しました"
+    db.audit(admin["username"], action, slug_value)
+    sync_all_users_skills(request.app)
+    return RedirectResponse(
+        f"/admin/skills?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.post("/admin/skills/import")
+def admin_skills_import(
+    request: Request,
+    file: UploadFile = File(None),
+    slug: str = Form(""),
+    csrf: str = Form(""),
+):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    if file is None:
+        return RedirectResponse(
+            "/admin/skills?msg=ZIP ファイルを選択してください", status_code=303
+        )
+    data = file.file.read(skills.MAX_ARCHIVE_BYTES + 1)
+    try:
+        if not data:
+            raise skills.SkillValidationError("ZIP ファイルが空です")
+        if len(data) > skills.MAX_ARCHIVE_BYTES:
+            raise skills.SkillValidationError(
+                f"ZIP は {skills.MAX_ARCHIVE_BYTES // (1024 * 1024)} MiB 以内にしてください"
+            )
+        parsed = skills.parse_skill_archive(data)
+        slug_value = (
+            skills.validate_skill_id(slug)
+            if slug.strip()
+            else skills.validate_skill_id(parsed["slug_hint"])
+        )
+    except skills.SkillValidationError as exc:
+        return _render_admin_skills(request, form_error=str(exc))
+
+    existing = db.get_skill_by_slug(slug_value)
+    if existing is None:
+        db.create_skill(
+            slug_value,
+            parsed["name"],
+            parsed["description"],
+            parsed["body"],
+            files=parsed["files"],
+        )
+        action = "skill_import_create"
+        msg_text = f"スキル {slug_value} を ZIP から追加しました"
+    else:
+        db.update_skill(
+            int(existing["id"]),
+            parsed["name"],
+            parsed["description"],
+            parsed["body"],
+            files=parsed["files"],
+            replace_files=True,
+        )
+        action = "skill_import_update"
+        msg_text = f"スキル {slug_value} を ZIP の内容で更新しました"
+    db.audit(admin["username"], action, f"{slug_value} files={len(parsed['files'])}")
+    sync_all_users_skills(request.app)
+    return RedirectResponse(
+        f"/admin/skills?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
+@app.post("/admin/skills/{skill_id}/delete")
+def admin_skills_delete(request: Request, skill_id: int, csrf: str = Form("")):
+    check_csrf(request, csrf)
+    admin = require_admin(request)
+    row = db.get_skill(skill_id)
+    if row is None:
+        raise HTTPException(status_code=404)
+    db.delete_skill(skill_id)
+    db.audit(admin["username"], "skill_delete", row["slug"])
+    sync_all_users_skills(request.app)
+    msg_text = f"スキル {row['slug']} を削除しました"
+    return RedirectResponse(
+        f"/admin/skills?msg={urllib.parse.quote(msg_text)}", status_code=303
+    )
+
+
 @app.get("/admin/resources", response_class=HTMLResponse)
 def admin_resources(request: Request):
     """Live usage of every managed container plus 24h peaks (spec 07)."""
@@ -3092,6 +3357,7 @@ def provision_projects_no_request(app: FastAPI, workspace) -> None:
         for project in db.list_projects(int(workspace["user_id"])):
             docker_manager.provision_project(workspace, project)
         sync_user_git_credentials(app, int(workspace["user_id"]), configure=False)
+        sync_user_skills(app, int(workspace["user_id"]))
         docker_manager.run_configure(workspace)
     except Exception as exc:
         log.warning("auto_start provisioning failed for %s: %s", workspace["container_name"], exc)

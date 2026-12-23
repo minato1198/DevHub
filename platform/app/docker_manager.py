@@ -638,6 +638,73 @@ class DockerManager:
                 pass
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    # ------------------------------------------- shared skills
+
+    def sync_skills(self, ws, skills_payload: list[dict]) -> bool:
+        """Push a user's enabled shared skills into ~/.config/opencode/skills.
+
+        Like Git credential sync, the JSON payload is staged as a 0600 file via
+        put_archive and consumed by a container-side helper. Skill contents are
+        not secret, but the same path avoids argv/shell size limits.
+        """
+        payload = json.dumps({"skills": skills_payload}, ensure_ascii=False).encode("utf-8")
+        try:
+            container = self.client.containers.get(ws["container_name"])
+        except (NotFound, APIError, DockerException):
+            log.warning("skills sync skipped: container unavailable for %s", ws["container_name"])
+            return False
+        tmpdir = tempfile.mkdtemp(prefix="devhub-skillsync-")
+        tar_path = Path(tmpdir) / "payload.tar"
+        try:
+            mkdir = container.exec_run(
+                [
+                    "bash", "-lc",
+                    "mkdir -p /tmp/devhub-skills-sync && chmod 700 /tmp/devhub-skills-sync",
+                ],
+                user="dev",
+                demux=False,
+            )
+            if mkdir.exit_code != 0:
+                log.warning("skills sync failed: could not prepare scratch dir")
+                return False
+            with tarfile.open(tar_path, "w") as archive:
+                info = tarfile.TarInfo("payload.json")
+                info.size = len(payload)
+                info.mode = 0o600
+                info.uid = 1000
+                info.gid = 1000
+                info.uname = "dev"
+                info.gname = "dev"
+                archive.addfile(info, io.BytesIO(payload))
+            with open(tar_path, "rb") as handle:
+                self.client.api.put_archive(container.id, "/tmp/devhub-skills-sync", handle)
+            result = container.exec_run(
+                ["python3", "/usr/local/lib/devhub/skills_sync.py", "/tmp/devhub-skills-sync/payload.json"],
+                user="dev",
+                environment={"HOME": "/home/dev"},
+                demux=False,
+            )
+            if result.exit_code != 0:
+                output = (result.output or b"").decode("utf-8", "replace").strip()
+                log.warning(
+                    "skills sync failed for %s: %s",
+                    ws["container_name"],
+                    output[:200] or f"exit {result.exit_code}",
+                )
+                return False
+            return True
+        except (NotFound, APIError, DockerException, OSError, tarfile.TarError) as exc:
+            log.warning("skills sync failed for %s: %s", ws["container_name"], exc)
+            return False
+        finally:
+            try:
+                container.exec_run(
+                    ["bash", "-lc", "rm -rf /tmp/devhub-skills-sync"], user="dev", demux=False
+                )
+            except (NotFound, APIError, DockerException):
+                pass
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
     def move_project_directory(self, ws, project, new_slug: str) -> None:
         """Move /home/dev/projects/<old slug> to the new slug inside a running container (plan 15)."""
         old_dir = f"{PROJECTS_DIR}/{project['slug']}"

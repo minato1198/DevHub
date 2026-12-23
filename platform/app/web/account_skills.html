@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}スキル · DevHub{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>スキル</h1>
+    <p class="muted">管理者が共有する OpenCode スキルから、このアカウントで使うものを選びます。選んだスキルは <code>~/.config/opencode/skills</code> に同期され、OpenCode から利用できます。</p>
+  </div>
+  <span class="badge off">{{ enabled_count }} / {{ skill_rows|length }} 有効</span>
+</div>
+
+<section class="card">
+  <h2>利用するスキル</h2>
+  {% if skill_rows %}
+  <form method="post" action="/account/skills" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>利用</th><th>スキル ID</th><th>名前・説明</th><th>補助ファイル</th></tr>
+        </thead>
+        <tbody>
+          {% for s in skill_rows %}
+          <tr>
+            <td>
+              <input type="checkbox" name="enabled" value="{{ s.slug }}" id="skill-{{ loop.index }}" {{ 'checked' if s.enabled else '' }}>
+              <label for="skill-{{ loop.index }}" class="small">有効</label>
+            </td>
+            <td><code>{{ s.slug }}</code></td>
+            <td>
+              <strong>{{ s.name }}</strong>
+              <div class="muted small">{{ s.description }}</div>
+            </td>
+            <td class="small muted">{{ s.file_count }} 個</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="actions">
+      <button type="submit" class="primary">選択を保存</button>
+    </div>
+  </form>
+  <p class="hint">保存はワークスペース起動中なら即座に反映されます。停止中の場合は次回起動時に反映されます。OpenCode は通常起動中でも変更を認識しますが、反映されない場合は <code>opencode reload</code> または再起動で再読み込みしてください。</p>
+  {% else %}
+  <p class="muted">まだ共有スキルがありません。管理者がスキルを追加するとここに表示されます。</p>
+  {% endif %}
+</section>
+{% endblock %}
