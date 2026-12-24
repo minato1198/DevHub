@@ -7,10 +7,12 @@
     <h1>ユーザー管理</h1>
     <p class="muted">アカウントとワークスペースの割り当てを管理します。1ユーザーにつき1ワークスペースです。</p>
   </div>
-  <span class="badge off">{{ users|length }} ユーザー</span>
-  <span class="badge {{ 'warn' if running_limit and running_count >= running_limit else 'ok' }}">
-    起動中 {{ running_count }} / {{ '無制限' if running_limit == 0 else running_limit }}
-  </span>
+  <div class="badges">
+    <span class="badge off">{{ users|length }} ユーザー</span>
+    <span class="badge {{ 'warn' if running_limit and running_count >= running_limit else 'ok' }}">
+      起動中 {{ running_count }} / {{ '無制限' if running_limit == 0 else running_limit }}
+    </span>
+  </div>
 </div>
 
 <section class="card">
@@ -102,7 +104,7 @@
               <button type="submit" class="ghost small-btn">停止</button>
             </form>
             <details class="pop">
-              <summary class="small-btn ghost">パスワード</summary>
+              <summary class="button small-btn ghost">パスワード</summary>
               <form method="post" action="/admin/users/{{ u.id }}/password" class="pop-body">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <input type="password" name="password" minlength="10" autocomplete="new-password" placeholder="新しいパスワード" required>
@@ -111,7 +113,7 @@
             </details>
             {% if u.id != user.id %}
             <details class="pop">
-              <summary class="small-btn ghost danger">削除</summary>
+              <summary class="button small-btn ghost danger">削除</summary>
               <form method="post" action="/admin/users/{{ u.id }}/delete" class="pop-body" onsubmit="return confirm('{{ u.username }} を削除しますか？');">
                 <input type="hidden" name="csrf" value="{{ csrf }}">
                 <label class="checkbox small"><input type="checkbox" name="delete_data" value="1"> home volume も削除</label>

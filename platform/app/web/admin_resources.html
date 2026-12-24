@@ -55,34 +55,36 @@
 <section class="card">
   <h2>コンテナ使用量</h2>
   <p class="muted">60 秒ごとに全 managed コンテナ(本体 + sidecar)を計測。48 時間より古いサンプルは削除されます。</p>
-  <table class="table">
-    <thead>
-      <tr><th>コンテナ</th><th>CPU</th><th>メモリ</th><th>プロセス</th><th>24h ピーク</th><th>CPU 推移</th><th>起動時間</th><th>計測</th></tr>
-    </thead>
-    <tbody>
-      {% for r in resource_rows %}
-      <tr>
-        <td class="mono">{{ r.container }}</td>
-        <td>{{ '%.1f'|format(r.cpu) }}%</td>
-        <td>
-          {{ (r.mem_used / 1048576)|round(1) }} MiB / {{ (r.mem_limit / 1048576)|round(0)|int }} MiB
-        </td>
-        <td>{{ r.pids }}</td>
-        <td class="small muted">CPU {{ '%.1f'|format(r.peak_cpu) }}% ・ {{ (r.peak_mem / 1048576)|round(1) }} MiB</td>
-        <td>
-          <span class="spark" title="直近24時間 (1本=1時間)">
-            {%- for v in r.spark -%}
-            <i class="{{ 'up' if v >= 20 else ('down' if v > 0 else 'none') }}"></i>
-            {%- endfor -%}
-          </span>
-        </td>
-        <td>{{ r.uptime }}</td>
-        <td class="small muted">{{ r.sampled_at }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="8" class="muted">まだサンプルがありません(最大 60 秒待ち)。</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>コンテナ</th><th>CPU</th><th>メモリ</th><th>プロセス</th><th>24h ピーク</th><th>CPU 推移</th><th>起動時間</th><th>計測</th></tr>
+      </thead>
+      <tbody>
+        {% for r in resource_rows %}
+        <tr>
+          <td class="mono">{{ r.container }}</td>
+          <td>{{ '%.1f'|format(r.cpu) }}%</td>
+          <td>
+            {{ (r.mem_used / 1048576)|round(1) }} MiB / {{ (r.mem_limit / 1048576)|round(0)|int }} MiB
+          </td>
+          <td>{{ r.pids }}</td>
+          <td class="small muted">CPU {{ '%.1f'|format(r.peak_cpu) }}% ・ {{ (r.peak_mem / 1048576)|round(1) }} MiB</td>
+          <td>
+            <span class="spark" title="直近24時間 (1本=1時間)">
+              {%- for v in r.spark -%}
+              <i class="{{ 'up' if v >= 20 else ('down' if v > 0 else 'none') }}"></i>
+              {%- endfor -%}
+            </span>
+          </td>
+          <td>{{ r.uptime }}</td>
+          <td class="small muted">{{ r.sampled_at }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="muted">まだサンプルがありません(最大 60 秒待ち)。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </section>
 {% endblock %}

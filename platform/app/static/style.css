@@ -36,6 +36,7 @@ code {
   padding: 1px 6px;
   font-size: 12.5px;
   font-family: "Cascadia Mono", Consolas, monospace;
+  overflow-wrap: anywhere;
 }
 
 .topbar {
@@ -43,9 +44,10 @@ code {
   background: #0e1a22;
   color: #eef6f5;
   display: flex;
-  gap: 24px;
-  padding: 0 28px;
-  height: 58px;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  min-height: 58px;
+  padding: 8px 28px;
   position: sticky;
   top: 0;
   z-index: 20;
@@ -58,15 +60,16 @@ code {
 }
 .brand span { color: #5eead4; }
 .brand:hover { text-decoration: none; }
-.nav { display: flex; gap: 4px; flex: 1; }
+.nav { display: flex; flex-wrap: wrap; gap: 4px; flex: 1 1 300px; min-width: 0; }
 .nav a {
   border-radius: 7px;
   color: #b9c8ce;
   font-size: 14px;
   padding: 6px 11px;
+  white-space: nowrap;
 }
 .nav a:hover { background: #1b2c36; color: #fff; text-decoration: none; }
-.who { align-items: center; display: flex; gap: 10px; font-size: 13px; color: #b9c8ce; }
+.who { align-items: center; display: flex; gap: 10px; font-size: 13px; color: #b9c8ce; white-space: nowrap; }
 .who-name { color: #e8f1f0; }
 
 .page { margin: 0 auto; max-width: 1120px; padding: 34px 24px 64px; }
@@ -79,7 +82,9 @@ code {
 }
 h1 { font-size: 24px; line-height: 1.35; margin: 0 0 6px; letter-spacing: -.01em; }
 h2 { font-size: 16px; margin: 0 0 12px; }
+h3 { font-size: 14px; margin: 18px 0 10px; }
 p { margin: 0 0 12px; }
+.badges { align-items: center; display: flex; flex-wrap: wrap; gap: 8px; }
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
 
@@ -121,6 +126,7 @@ p { margin: 0 0 12px; }
 }
 
 .actions { align-items: center; display: flex; flex-wrap: wrap; gap: 8px; margin: 15px 0; }
+.actions .hint { margin: 0; }
 .inline { display: inline; }
 
 button, .button {
@@ -135,6 +141,7 @@ button, .button {
   padding: 8px 16px;
   text-align: center;
   transition: background .15s ease, border-color .15s ease;
+  white-space: nowrap;
 }
 button:hover, .button:hover { text-decoration: none; }
 .primary { background: var(--accent); color: #fff; }
@@ -153,8 +160,8 @@ button:hover, .button:hover { text-decoration: none; }
 .link:hover { color: #fff; text-decoration: underline; }
 .small-btn { font-size: 12.5px; padding: 4px 10px; }
 
-label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 12px; }
-label input, label select, .pop-body input {
+label, .field-label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 12px; }
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), select, textarea) {
   background: #fff;
   border: 1px solid #cbd6dc;
   border-radius: 8px;
@@ -165,20 +172,28 @@ label input, label select, .pop-body input {
   padding: 8px 10px;
   width: 100%;
 }
-label input:focus, label select:focus {
+textarea { line-height: 1.5; min-height: 5rem; resize: vertical; }
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), select, textarea):focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgb(15 118 110 / 12%);
   outline: none;
 }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); flex: 0 0 auto; margin: 0; }
 label.checkbox { align-items: center; display: flex; font-weight: 500; gap: 8px; }
 label.checkbox input { margin: 0; width: auto; }
-.checks { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; }
+.checks { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 6px; }
+.checks label.checkbox { margin: 0; }
+.toggle-cell { align-items: center; display: flex; gap: 8px; white-space: nowrap; }
+.toggle-cell label { margin: 0; }
 .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; white-space: nowrap; }
 .row-settings { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
 .setting-form { display: flex; align-items: center; gap: 6px; }
-.mini-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
-.small-select, .small-input { font-size: 12.5px; padding: 3px 6px; width: auto; }
+.mini-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin: 0; }
+form:not(.env-row-form) > .mini-label + button,
+form:not(.env-row-form) > .mini-label + .button { margin-top: 8px; }
+.small-select, .small-input { font-size: 12.5px; margin-top: 0; padding: 3px 6px; width: auto; }
 .limits-form { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.env-row-form { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .stack { display: flex; flex-direction: column; gap: 4px; }
 .form-grid { display: grid; gap: 0 18px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .span-2 { grid-column: 1 / -1; }
@@ -277,7 +292,6 @@ th {
 }
 td { border-bottom: 1px solid #eef2f4; padding: 10px; vertical-align: top; }
 tr:last-child td { border-bottom: 0; }
-.actions-cell { min-width: 300px; }
 .actions-cell form, .actions-cell details { display: inline-block; margin: 0 4px 4px 0; }
 
 /* ダッシュボードのプロジェクト表 */
@@ -318,12 +332,13 @@ td.dir { color: var(--muted); font-size: 12.5px; }
   box-shadow: var(--shadow);
   margin-top: 8px;
   min-width: 220px;
+  max-width: calc(100vw - 28px);
   padding: 12px;
   position: absolute;
   right: 0;
   z-index: 10;
 }
-.pop-body input[type="text"] { margin-bottom: 8px; }
+.pop-body input[type="text"], .pop-body input[type="password"] { margin-bottom: 8px; }
 
 .login-wrap { align-items: center; display: flex; justify-content: center; min-height: 70vh; }
 .login-card { width: 380px; padding: 30px 32px; }
@@ -343,10 +358,29 @@ pre.detail {
   white-space: pre-wrap;
 }
 
+@media (min-width: 721px) {
+  /* 行内ポップアップが table-wrap のスクロール領域で見切れないようにする */
+  .table-wrap:has(details[open]) { overflow: visible; }
+}
+
+@media (max-width: 900px) {
+  .topbar { gap: 8px 12px; padding: 8px 14px; }
+  .who { margin-left: auto; }
+  .nav {
+    flex: 1 0 100%;
+    flex-wrap: nowrap;
+    order: 3;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .nav::-webkit-scrollbar { display: none; }
+  .nav a { flex: 0 0 auto; }
+}
+
 @media (max-width: 720px) {
-  .topbar { gap: 10px; padding: 0 14px; }
   .who-name { display: none; }
   .page { padding: 20px 14px 48px; }
   .form-grid { grid-template-columns: 1fr; }
-  .page-head { flex-direction: column; }
+  .page-head { gap: 10px; flex-direction: column; }
 }

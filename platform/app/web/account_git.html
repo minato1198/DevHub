@@ -50,7 +50,7 @@
     <div class="actions">
       <button type="submit" class="primary">保存</button>
       {% if editing and editing.id %}
-      <a class="ghost small-btn" href="/account/git">編集をやめる</a>
+      <a class="button ghost small-btn" href="/account/git">編集をやめる</a>
       {% endif %}
     </div>
   </form>
@@ -81,7 +81,7 @@
           <td>{{ c.label }}</td>
           <td class="small muted">{{ c.updated_at }}</td>
           <td class="actions-cell">
-            <a class="ghost small-btn" href="/account/git?edit={{ c.id }}">編集</a>
+            <a class="button ghost small-btn" href="/account/git?edit={{ c.id }}">編集</a>
             <form method="post" action="/account/git/{{ c.id }}/delete" class="inline"
                   onsubmit="return confirm('{{ c.host }} ({{ c.kind }}) の認証情報を削除しますか?');">
               <input type="hidden" name="csrf" value="{{ csrf }}">

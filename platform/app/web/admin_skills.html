@@ -31,7 +31,7 @@
           <td class="small muted">{{ s.file_count }} 個</td>
           <td class="small muted">{{ s.updated_at }}</td>
           <td class="actions-cell">
-            <a class="ghost small-btn" href="/admin/skills?editing={{ s.id }}">編集</a>
+            <a class="button ghost small-btn" href="/admin/skills?editing={{ s.id }}">編集</a>
             <form method="post" action="/admin/skills/{{ s.id }}/delete" class="inline"
                   onsubmit="return confirm('スキル {{ s.slug }} を削除しますか?');">
               <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -48,7 +48,7 @@
   <p class="hint">スキルは <code>~/.config/opencode/skills/&lt;スキル ID&gt;/SKILL.md</code> として配置されます。OpenCode は frontmatter の <code>name</code> と <code>description</code> を読み、必要に応じて本文や補助ファイルを参照します。</p>
   {% if not editing and not creating %}
   <div class="actions">
-    <a class="primary" href="/admin/skills?editing=new">新しいスキル</a>
+    <a class="button primary" href="/admin/skills?editing=new">新しいスキル</a>
   </div>
   {% endif %}
 </section>
@@ -98,7 +98,7 @@
     <p class="hint">補助ファイル (scripts / references など) は「ZIP から追加・更新」で登録・置き換えできます。ここで保存しても既存の補助ファイルは維持されます。</p>
     <div class="actions">
       <button type="submit" class="primary">保存</button>
-      <a class="ghost small-btn" href="/admin/skills">キャンセル</a>
+      <a class="button ghost small-btn" href="/admin/skills">キャンセル</a>
     </div>
   </form>
   {% else %}

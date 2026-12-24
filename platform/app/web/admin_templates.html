@@ -35,7 +35,7 @@
           </td>
           <td class="small muted">{{ t.updated_at }}</td>
           <td class="actions-cell">
-            <a class="ghost small-btn" href="/admin/templates?editing={{ t.id }}">編集</a>
+            <a class="button ghost small-btn" href="/admin/templates?editing={{ t.id }}">編集</a>
             {% if t.in_db %}
             <form method="post" action="/admin/templates/{{ t.id }}/delete" class="inline"
                   onsubmit="return confirm('{{ t.id }} の DB 定義を削除しますか?');">
@@ -80,19 +80,21 @@
     <div class="mini-label"><span class="muted">ports (offset 0 = OpenCode)</span>
       <button type="button" class="ghost small-btn" onclick="addPortRow()">行を追加</button>
     </div>
-    <table class="table" id="port-rows">
-      <thead><tr><th>名前</th><th>container</th><th>offset</th><th></th></tr></thead>
-      <tbody>
-        {% for p in (editing.ports if editing else [{'name': 'OpenCode', 'container': 4096, 'offset': 0}, {'name': 'Web', 'container': 5173, 'offset': 1}]) %}
-        <tr>
-          <td><input type="text" name="ports_name" value="{{ p.name }}" class="small-input"></td>
-          <td><input type="number" name="ports_container" value="{{ p.container }}" min="1" max="65535" class="small-input"></td>
-          <td><input type="number" name="ports_offset" value="{{ p.offset }}" min="0" max="{{ stride - 1 }}" class="small-input"></td>
-          <td><button type="button" class="ghost small-btn danger" onclick="this.closest('tr').remove()">×</button></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table id="port-rows">
+        <thead><tr><th>名前</th><th>container</th><th>offset</th><th></th></tr></thead>
+        <tbody>
+          {% for p in (editing.ports if editing else [{'name': 'OpenCode', 'container': 4096, 'offset': 0}, {'name': 'Web', 'container': 5173, 'offset': 1}]) %}
+          <tr>
+            <td><input type="text" name="ports_name" value="{{ p.name }}" class="small-input"></td>
+            <td><input type="number" name="ports_container" value="{{ p.container }}" min="1" max="65535" class="small-input"></td>
+            <td><input type="number" name="ports_offset" value="{{ p.offset }}" min="0" max="{{ stride - 1 }}" class="small-input"></td>
+            <td><button type="button" class="ghost small-btn danger" onclick="this.closest('tr').remove()">×</button></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
     <label>env (JSON object・任意・メインコンテナの追加環境変数)
       <textarea name="env_json" rows="4" placeholder='{"NODE_ENV": "development"}'>{% if env_raw is defined %}{{ env_raw }}{% elif env_text %}{{ env_text }}{% elif editing and editing.env %}{{ editing.env | tojson(indent=2) }}{% endif %}</textarea>
     </label>
@@ -103,7 +105,7 @@
     <p class="hint">新しいイメージを使う場合は host 側でビルドが必要です:
       <code>docker build -t &lt;image&gt; templates/&lt;id&gt;</code> → <code>scripts/build-images.sh</code> に追記。</p>
     <div><button type="submit" class="primary">保存</button>
-      <a class="ghost small-btn" href="/admin/templates">キャンセル</a></div>
+      <a class="button ghost small-btn" href="/admin/templates">キャンセル</a></div>
   </form>
 </section>
 <script>
@@ -121,7 +123,7 @@ function addPortRow() {
 <section class="card">
   <h2>追加</h2>
   <p class="muted">既存テンプレートを複製して名前・ports・sidecars を変えられます。スターターは base に選んだテンプレートのものが使われます。</p>
-  <a class="primary" href="/admin/templates?editing=new">新しいテンプレート</a>
+  <a class="button primary" href="/admin/templates?editing=new">新しいテンプレート</a>
 </section>
 {% endif %}
 {% endblock %}

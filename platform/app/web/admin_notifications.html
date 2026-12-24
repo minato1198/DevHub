@@ -12,10 +12,10 @@
 <section class="card">
   <h2>履歴 (最大 100 件)</h2>
   <div class="actions">
-    <a class="ghost small-btn" href="/admin/notifications">すべて</a>
-    <a class="ghost small-btn" href="/admin/notifications?status=pending">pending</a>
-    <a class="ghost small-btn" href="/admin/notifications?status=sent">sent</a>
-    <a class="ghost small-btn" href="/admin/notifications?status=dead">dead</a>
+    <a class="button ghost small-btn" href="/admin/notifications">すべて</a>
+    <a class="button ghost small-btn" href="/admin/notifications?status=pending">pending</a>
+    <a class="button ghost small-btn" href="/admin/notifications?status=sent">sent</a>
+    <a class="button ghost small-btn" href="/admin/notifications?status=dead">dead</a>
     {% if status_filter %}<span class="tag">フィルタ: {{ status_filter }}</span>{% endif %}
   </div>
   <div class="table-wrap">

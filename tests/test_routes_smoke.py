@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import pathlib
+import re
+from html.parser import HTMLParser
 
 from app import db, templates_repo
 
@@ -308,3 +311,61 @@ def test_project_ownership_and_unknown_template(cfg, client_factory):
     )
     assert invalid.status_code == 200
     assert "プロジェクト名が不正です" in invalid.text
+
+
+def test_template_action_links_have_button_base_class():
+    """Action links/summaries styled as buttons need the shared .button layout base."""
+    web_dir = pathlib.Path(__file__).resolve().parents[1] / "platform" / "app" / "web"
+    tag_re = re.compile(r"<(?:a|summary)\b[^>]*\bclass=\"([^\"]+)\"")
+    flavored = {"ghost", "primary", "small-btn", "danger"}
+    offenders = []
+    for path in sorted(web_dir.glob("*.html")):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for match in tag_re.finditer(line):
+                classes = set(match.group(1).split())
+                if classes & flavored and "button" not in classes:
+                    offenders.append(f"{path.name}:{lineno}")
+    assert offenders == []
+
+
+class _LabelNestingParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.max_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "label":
+            self.depth += 1
+            self.max_depth = max(self.max_depth, self.depth)
+
+    def handle_endtag(self, tag):
+        if tag == "label":
+            self.depth -= 1
+
+
+def test_rendered_pages_have_no_nested_labels(cfg, client):
+    login_ok(client)
+    uid = db.get_user_by_name("admin")["id"]
+    project = db.get_default_project(uid)
+    paths = [
+        "/",
+        "/account",
+        "/account/git",
+        "/account/skills",
+        f"/projects/{project['id']}/env",
+        "/admin/users",
+        "/admin/settings",
+        "/admin/templates",
+        "/admin/templates?editing=new",
+        "/admin/skills",
+        "/admin/skills?editing=new",
+        "/admin/backups",
+        "/admin/notifications",
+    ]
+    for path in paths:
+        response = client.get(path)
+        assert response.status_code == 200, path
+        parser = _LabelNestingParser()
+        parser.feed(response.text)
+        assert parser.max_depth <= 1, f"nested <label> in {path}"

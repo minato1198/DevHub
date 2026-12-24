@@ -9,29 +9,31 @@
     同じ環境に入るため、プロジェクト固有の名前(例 <code>KAKEIBO_DB_URL</code>)を使ってください。
     変更は次回以降のコンテナ再作成で反映されます。「今すぐ反映」を選ぶと今すぐ再起動します(開発サーバーが落ちます)。
   </p>
-  <table class="table">
-    <thead><tr><th>キー</th><th>値</th><th>更新</th><th></th></tr></thead>
-    <tbody>
-      {% for row in env_rows %}
-      <tr>
-        <td class="mono">{{ row.key }}</td>
-        <td class="mono">{{ row.mask }}</td>
-        <td class="muted small">{{ row.updated_at }}</td>
-        <td>
-          <form method="post" action="/projects/{{ card_project.id }}/env/delete" class="inline"
-                onsubmit="return confirm('{{ row.key }} を削除しますか?');">
-            <input type="hidden" name="csrf" value="{{ csrf }}">
-            <input type="hidden" name="key" value="{{ row.key }}">
-            <label class="mini-label"><input type="checkbox" name="apply_now" value="1"> 今すぐ反映</label>
-            <button type="submit" class="ghost danger small-btn">削除</button>
-          </form>
-        </td>
-      </tr>
-      {% else %}
-      <tr><td colspan="4" class="muted">まだ環境変数はありません。</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>キー</th><th>値</th><th>更新</th><th></th></tr></thead>
+      <tbody>
+        {% for row in env_rows %}
+        <tr>
+          <td class="mono">{{ row.key }}</td>
+          <td class="mono">{{ row.mask }}</td>
+          <td class="muted small">{{ row.updated_at }}</td>
+          <td>
+            <form method="post" action="/projects/{{ card_project.id }}/env/delete" class="inline env-row-form"
+                  onsubmit="return confirm('{{ row.key }} を削除しますか?');">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="key" value="{{ row.key }}">
+              <label class="mini-label"><input type="checkbox" name="apply_now" value="1"> 今すぐ反映</label>
+              <button type="submit" class="ghost danger small-btn">削除</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">まだ環境変数はありません。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 
   <h3>追加 / 更新</h3>
   <form method="post" action="/projects/{{ card_project.id }}/env">

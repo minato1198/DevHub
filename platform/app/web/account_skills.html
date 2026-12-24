@@ -22,7 +22,7 @@
         <tbody>
           {% for s in skill_rows %}
           <tr>
-            <td>
+            <td class="toggle-cell">
               <input type="checkbox" name="enabled" value="{{ s.slug }}" id="skill-{{ loop.index }}" {{ 'checked' if s.enabled else '' }}>
               <label for="skill-{{ loop.index }}" class="small">有効</label>
             </td>

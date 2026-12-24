@@ -229,7 +229,7 @@
                 </form>
               {% endif %}
               <details class="pop">
-                <summary class="ghost small-btn">編集</summary>
+                <summary class="button ghost small-btn">編集</summary>
                 <form method="post" action="/projects/{{ card.project.id }}/rename" class="pop-body"
                       onsubmit="var s=this.elements.slug; return (!s || s.value===s.dataset.current) ? true : confirm('ディレクトリも移動します。よろしいですか?');">
                   <input type="hidden" name="csrf" value="{{ csrf }}">

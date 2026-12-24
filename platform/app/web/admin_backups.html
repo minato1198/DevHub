@@ -95,7 +95,7 @@
           <td class="actions-cell">
             {% if v.status == 'ok' and v.manifest %}
             <details class="pop">
-              <summary class="small-btn ghost danger">ポータル DB を復元</summary>
+              <summary class="button small-btn ghost danger">ポータル DB を復元</summary>
               <form method="post" action="/admin/backups/{{ v.stamp }}/restore/portal-db" class="pop-body"
                     onsubmit="return confirm('ポータル DB と secrets-key をバックアップ時点に戻します。復元前に自動バックアップを1件作成します。続けますか?');">
                 <input type="hidden" name="csrf" value="{{ csrf }}">

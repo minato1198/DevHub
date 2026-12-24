@@ -102,8 +102,9 @@
         <input type="checkbox" name="notify_webhook_secret_clear" value="1">
         保存済みの署名秘密を削除する
       </label>
-      <label>通知するイベント (チェックした分だけ)
-        <span class="checks">
+      <div class="span-2">
+        <span class="field-label">通知するイベント (チェックした分だけ)</span>
+        <div class="checks">
           {% set chosen = settings.notify_events.split(',') %}
           <label class="checkbox"><input type="checkbox" name="notify_events" value="idle_stop" {{ 'checked' if 'idle_stop' in chosen else '' }}> アイドル停止</label>
           <label class="checkbox"><input type="checkbox" name="notify_events" value="start_blocked" {{ 'checked' if 'start_blocked' in chosen else '' }}> 起動ブロック</label>
@@ -111,8 +112,8 @@
           <label class="checkbox"><input type="checkbox" name="notify_events" value="disk_low" {{ 'checked' if 'disk_low' in chosen else '' }}> ディスク逼迫</label>
           <label class="checkbox"><input type="checkbox" name="notify_events" value="backup_failed" {{ 'checked' if 'backup_failed' in chosen else '' }}> バックアップ失敗</label>
           <label class="checkbox"><input type="checkbox" name="notify_events" value="backup_stale" {{ 'checked' if 'backup_stale' in chosen else '' }}> バックアップ停滞</label>
-        </span>
-      </label>
+        </div>
+      </div>
     </div>
     <p class="hint">チェックなしは通知しません。送信は60秒周期のバックグラウンドで、失敗時は最大5回まで指数バックオフ再試行します。秘密を設定すると <code>X-DevHub-Signature-256</code> に <code>HMAC-SHA256(secret, timestamp + "." + body)</code> が付きます。秘密未設定時は従来どおり署名ヘッダなしで送信します。URL・秘密は画面・監査ログ・アプリログに記録されません。</p>
     <div class="actions">
