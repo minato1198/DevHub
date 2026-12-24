@@ -7,7 +7,7 @@ import pathlib
 import re
 from html.parser import HTMLParser
 
-from app import db, templates_repo
+from app import db, main, templates_repo
 
 from conftest import current_csrf, login_ok
 
@@ -369,3 +369,25 @@ def test_rendered_pages_have_no_nested_labels(cfg, client):
         parser = _LabelNestingParser()
         parser.feed(response.text)
         assert parser.max_depth <= 1, f"nested <label> in {path}"
+
+
+def test_format_jst_filter():
+    assert main.format_jst("2026-12-24T12:48:58+00:00") == "2026-12-24 21:48:58 JST"
+    assert main.format_jst("2026-12-24T12:48:58Z") == "2026-12-24 21:48:58 JST"
+    assert main.format_jst("2026-12-24T12:48:58") == "2026-12-24 21:48:58 JST"
+    assert main.format_jst("") == ""
+    assert main.format_jst(None) == ""
+    assert main.format_jst("not-a-date") == "not-a-date"
+
+
+def test_audit_page_displays_jst(cfg, client):
+    login_ok(client)
+    db.audit("tester", "jst_probe", "detail")
+    raw = db.list_audit(action="jst_probe")[0]["created_at"]
+    assert raw.endswith("+00:00")
+    page = client.get("/admin/audit?action=jst_probe")
+    assert page.status_code == 200
+    expected = main.format_jst(raw)
+    assert expected.endswith(" JST")
+    assert expected in page.text
+    assert raw not in page.text

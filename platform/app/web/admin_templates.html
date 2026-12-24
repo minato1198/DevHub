@@ -33,7 +33,7 @@
             {% if t.in_db %}<span class="tag">DB</span>{% endif %}
             {% if t.on_disk %}<span class="tag">file</span>{% endif %}
           </td>
-          <td class="small muted">{{ t.updated_at }}</td>
+          <td class="small muted">{{ t.updated_at | jst }}</td>
           <td class="actions-cell">
             <a class="button ghost small-btn" href="/admin/templates?editing={{ t.id }}">編集</a>
             {% if t.in_db %}

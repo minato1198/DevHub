@@ -17,7 +17,7 @@
         <tr>
           <td class="mono">{{ row.key }}</td>
           <td class="mono">{{ row.mask }}</td>
-          <td class="muted small">{{ row.updated_at }}</td>
+          <td class="muted small">{{ row.updated_at | jst }}</td>
           <td>
             <form method="post" action="/projects/{{ card_project.id }}/env/delete" class="inline env-row-form"
                   onsubmit="return confirm('{{ row.key }} を削除しますか?');">

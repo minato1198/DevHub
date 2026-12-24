@@ -17,7 +17,7 @@
         <span class="small muted">間隔 {{ backup_summary.interval_hours }} 時間 ・ 保持 {{ backup_summary.keep }} 件</span></div>
     </div>
     <div><span class="muted small">最終成功</span>
-      <div>{{ backup_summary.last_ok_at or 'なし' }}
+      <div>{{ (backup_summary.last_ok_at | jst) or 'なし' }}
         {% if backup_summary.last_size is not none %}<span class="small muted">({{ (backup_summary.last_size / 1048576)|round(2) }} MiB)</span>{% endif %}</div>
     </div>
   </div>
@@ -60,7 +60,7 @@
             {% if v.error %}<div class="small muted">{{ v.error }}</div>{% endif %}
           </td>
           <td>{{ v.trigger }}</td>
-          <td class="small muted">{{ v.started_at }}<br>{{ v.finished_at or '—' }}</td>
+          <td class="small muted">{{ v.started_at | jst }}<br>{{ (v.finished_at | jst) or '—' }}</td>
           <td class="small">{% if v.size_bytes is not none %}{{ (v.size_bytes / 1048576)|round(2) }} MiB{% else %}—{% endif %}</td>
           <td class="small">
             {% if v.manifest_error %}<div class="muted">{{ v.manifest_error }}</div>{% endif %}

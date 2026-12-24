@@ -45,7 +45,7 @@
       <tbody>
         {% for row in rows %}
         <tr>
-          <td class="mono">{{ row.created_at }}</td>
+          <td class="mono">{{ row.created_at | jst }}</td>
           <td>{{ row.actor }}</td>
           <td><span class="tag">{{ row.action }}</span></td>
           <td class="muted small">{{ row.detail }}</td>

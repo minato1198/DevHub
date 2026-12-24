@@ -31,10 +31,10 @@
           <td><span class="badge {{ 'ok' if d.status == 'sent' else ('warn' if d.status == 'pending' else 'off') }}">{{ d.status }}</span></td>
           <td>{{ d.attempts }}</td>
           <td class="small">{{ d.last_error or '—' }}</td>
-          <td class="small muted">{{ d.created_at }}</td>
-          <td class="small muted">{{ d.last_attempt_at or '—' }}</td>
-          <td class="small muted">{{ d.next_attempt_at or '—' }}</td>
-          <td class="small muted">{{ d.sent_at or '—' }}</td>
+          <td class="small muted">{{ d.created_at | jst }}</td>
+          <td class="small muted">{{ (d.last_attempt_at | jst) or '—' }}</td>
+          <td class="small muted">{{ (d.next_attempt_at | jst) or '—' }}</td>
+          <td class="small muted">{{ (d.sent_at | jst) or '—' }}</td>
           <td class="actions-cell">
             {% if d.status in ('pending', 'dead') %}
             <form method="post" action="/admin/notifications/retry" class="inline">

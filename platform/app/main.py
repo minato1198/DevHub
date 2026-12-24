@@ -47,6 +47,25 @@ log = logging.getLogger("devhub.portal")
 BASE_DIR = Path(__file__).parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "web"))
 
+JST = timezone(timedelta(hours=9))
+
+
+def format_jst(value) -> str:
+    """Format a stored UTC timestamp as JST for UI display."""
+    if not value:
+        return ""
+    text = str(value).strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S JST")
+
+
+templates.env.filters["jst"] = format_jst
+
 
 def _static_version() -> str:
     """Cache-buster for the stylesheet: changes whenever style.css changes."""
@@ -3307,9 +3326,6 @@ async def _backup_loop(app: FastAPI) -> None:
             raise
         except Exception:
             log.exception("backup loop failed")
-
-
-JST = timezone(timedelta(hours=9))
 
 
 def _schedule_pass(app: FastAPI) -> None:

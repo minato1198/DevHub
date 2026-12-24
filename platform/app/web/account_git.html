@@ -79,7 +79,7 @@
             {% endif %}
           </td>
           <td>{{ c.label }}</td>
-          <td class="small muted">{{ c.updated_at }}</td>
+          <td class="small muted">{{ c.updated_at | jst }}</td>
           <td class="actions-cell">
             <a class="button ghost small-btn" href="/account/git?edit={{ c.id }}">編集</a>
             <form method="post" action="/account/git/{{ c.id }}/delete" class="inline"

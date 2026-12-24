@@ -24,7 +24,7 @@
       <strong>バックアップ</strong>
       {% if backup.enabled %}
         {% if backup.stale %}<span class="badge warn">停滞</span>{% elif backup.last_ok_at %}<span class="badge ok">正常</span>{% else %}<span class="badge warn">未実行</span>{% endif %}
-        <div class="small">最終成功: {{ backup.last_ok_at or 'なし' }}{% if backup.age_hours is not none %} ({{ backup.age_hours }} 時間前){% endif %}</div>
+        <div class="small">最終成功: {{ (backup.last_ok_at | jst) or 'なし' }}{% if backup.age_hours is not none %} ({{ backup.age_hours }} 時間前){% endif %}</div>
       {% else %}
         <span class="badge off">無効</span>
       {% endif %}
@@ -78,7 +78,7 @@
             </span>
           </td>
           <td>{{ r.uptime }}</td>
-          <td class="small muted">{{ r.sampled_at }}</td>
+          <td class="small muted">{{ r.sampled_at | jst }}</td>
         </tr>
         {% else %}
         <tr><td colspan="8" class="muted">まだサンプルがありません(最大 60 秒待ち)。</td></tr>
