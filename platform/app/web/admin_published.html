@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}公開 Web / API · DevHub{% endblock %}
+{% block content %}
+{% set labels = {'running': '起動中', 'exited': '停止', 'created': '作成済み', 'paused': '一時停止', 'dead': '異常終了', 'missing': '未作成', 'stopped': '停止', 'error': 'エラー', 'unknown': '不明'} %}
+<div class="page-head">
+  <div>
+    <h1>公開 Web / API</h1>
+    <p class="muted">全ユーザーのプロジェクトで公開しているプレビュー URL の一覧です。60 秒ごとのプローブ結果を反映します。</p>
+  </div>
+  <div class="badges">
+    <span class="badge ok">公開中 {{ live_urls }}</span>
+    <span class="badge off">URL {{ total_urls }}</span>
+    <span class="badge off">プロジェクト {{ total_projects }}</span>
+  </div>
+</div>
+
+<section class="card table-card">
+  <div class="actions">
+    <a class="button small-btn {{ 'primary' if not only_live else 'ghost' }}" href="/admin/published">すべて</a>
+    <a class="button small-btn {{ 'primary' if only_live else 'ghost' }}" href="/admin/published?only=live">公開中のみ</a>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ユーザー</th>
+          <th>プロジェクト</th>
+          <th>テンプレート</th>
+          <th>プレビュー</th>
+          <th>24h稼働</th>
+          <th>ワークスペース</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for card in cards %}
+        {% set live_any = card.live_count > 0 %}
+        <tr>
+          <td>
+            <strong>{{ card.project.username }}</strong>
+            <div class="small muted">{{ card.project.display_name }}</div>
+          </td>
+          <td>
+            <span class="pname">{{ card.project.name }}</span>
+            {% if card.project.slug == 'default' %}<span class="tag">デフォルト</span>{% endif %}
+            <span class="pslug">{{ card.project.slug }}</span>
+          </td>
+          <td>{{ card.template.name or card.project.template_id }}</td>
+          <td>
+            {% for p in card.previews %}
+            <div class="port">
+              <span class="port-name">{{ p.name }}</span>
+              <a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.url }}</a>
+              {% if p.total %}
+              <span class="badge {{ 'ok' if p.live else 'off' }}"
+                    title="{% if p.seen_min is not none %}最終観測 {{ p.seen_min }}分前{% endif %}">{{ '公開中' if p.live else '待受なし' }}</span>
+              {% else %}
+              <span class="badge off">未観測</span>
+              {% endif %}
+            </div>
+            {% if p.title %}
+            <div class="small muted">検出されたアプリ: <span class="tag">{{ p.title }}</span></div>
+            {% endif %}
+            {% endfor %}
+          </td>
+          <td class="usage {{ 'live' if live_any }}">
+            {% for p in card.previews %}
+            <div class="spark-row">
+              {% if card.previews | length > 1 %}<span class="spark-name">{{ p.name }}</span>{% endif %}
+              <span class="spark" title="{{ p.name }} 直近24時間 (1本=1時間)">
+                {%- for v in p.spark -%}
+                <i class="{{ 'up' if v == 1 else ('down' if v == 0 else 'none') }}"></i>
+                {%- endfor -%}
+              </span>
+            </div>
+            {% endfor %}
+          </td>
+          <td>
+            <span class="badge {{ 'ok' if card.project.status == 'running' else 'off' }}">{{ labels.get(card.project.status, card.project.status) }}</span>
+            {% if card.project.last_active %}
+            <div class="small muted">最終活動 {{ card.project.last_active | jst }}</div>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">{% if only_live %}公開中の URL はありません。{% else %}公開ポートを持つプロジェクトはありません。{% endif %}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

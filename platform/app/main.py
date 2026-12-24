@@ -255,12 +255,40 @@ def workspace_context(request: Request, user, workspace):
     }
 
 
-def project_cards(request: Request, user) -> list[dict]:
-    """One dashboard card per project, with preview probe state (spec 13.7).
+def _project_previews(docker_manager: DockerManager, project, host: str) -> list[dict]:
+    """Preview port cards for a project, with 24h probe state (spec 13.7).
 
     `usage` is the share of the last 24h of probes that found the port
     answering; `title` is the page title the portal last saw there.
     """
+    stats = db.probe_stats(int(project["id"]))
+    previews = []
+    for port in docker_manager.preview_ports(project):
+        entry = stats.get(port["port"], {})
+        total = int(entry.get("total", 0))
+        up = int(entry.get("up", 0))
+        last_ok = entry.get("last_ok_at")
+        previews.append(
+            {
+                "name": port["name"],
+                "port": port["port"],
+                "url": f"http://{host}:{port['port']}",
+                "total": total,
+                "up": up,
+                "usage": round(100 * up / total) if total else None,
+                # The most recent probe answered: something is listening now.
+                "live": bool(total) and entry.get("last_checked_at") == last_ok,
+                "seen_min": _minutes_since(last_ok) if last_ok else None,
+                "title": entry.get("title"),
+                # 24 hourly buckets, oldest first: 1 up / 0 down / -1 unobserved.
+                "spark": db.probe_sparkline(int(project["id"]), port["port"]),
+            }
+        )
+    return previews
+
+
+def project_cards(request: Request, user) -> list[dict]:
+    """One dashboard card per project, with preview probe state (spec 13.7)."""
     docker_manager = manager(request)
     host = public_host(request)
     workspace = db.get_default_project(user["id"])
@@ -268,38 +296,42 @@ def project_cards(request: Request, user) -> list[dict]:
     cards = []
     for project in db.list_projects(user["id"], include_archived=True):
         template = request.app.state.templates_map.get(project["template_id"], {})
-        stats = db.probe_stats(int(project["id"]))
-        previews = []
-        for port in docker_manager.preview_ports(project):
-            entry = stats.get(port["port"], {})
-            total = int(entry.get("total", 0))
-            up = int(entry.get("up", 0))
-            last_ok = entry.get("last_ok_at")
-            previews.append(
-                {
-                    "name": port["name"],
-                    "port": port["port"],
-                    "url": f"http://{host}:{port['port']}",
-                    "total": total,
-                    "up": up,
-                    "usage": round(100 * up / total) if total else None,
-                    # The most recent probe answered: something is listening now.
-                    "live": bool(total) and entry.get("last_checked_at") == last_ok,
-                    "seen_min": _minutes_since(last_ok) if last_ok else None,
-                    "title": entry.get("title"),
-                    # 24 hourly buckets, oldest first: 1 up / 0 down / -1 unobserved.
-                    "spark": db.probe_sparkline(int(project["id"]), port["port"]),
-                }
-            )
         cards.append(
             {
                 "project": project,
                 "template": template,
                 "directory": docker_manager.project_directory(project),
-                "previews": previews,
+                "previews": _project_previews(docker_manager, project, host),
                 "git": _project_git(docker_manager, workspace, project, container_running),
             }
         )
+    return cards
+
+
+def published_cards(request: Request) -> list[dict]:
+    """Admin-wide list of every active project's preview URL and probe state."""
+    docker_manager = manager(request)
+    host = public_host(request)
+    cards = []
+    for project in db.list_projects():
+        previews = _project_previews(docker_manager, project, host)
+        if not previews:
+            continue
+        cards.append(
+            {
+                "project": project,
+                "template": request.app.state.templates_map.get(project["template_id"], {}),
+                "previews": previews,
+                "live_count": sum(1 for preview in previews if preview["live"]),
+            }
+        )
+    cards.sort(
+        key=lambda card: (
+            0 if card["live_count"] else 1,
+            card["project"]["username"].lower(),
+            card["project"]["slug"],
+        )
+    )
     return cards
 
 
@@ -1869,6 +1901,28 @@ def admin_delete_user(
     db.delete_user(user_id)
     db.audit(admin["username"], "delete_user", user["username"] if user else str(user_id))
     return RedirectResponse("/admin/users?msg=ユーザーを削除しました", status_code=303)
+
+
+@app.get("/admin/published", response_class=HTMLResponse)
+def admin_published(request: Request, only: str = ""):
+    """Cross-user list of published Web/API preview URLs and probe status."""
+    require_admin(request)
+    cards = published_cards(request)
+    total_projects = len(cards)
+    total_urls = sum(len(card["previews"]) for card in cards)
+    live_urls = sum(card["live_count"] for card in cards)
+    only_live = only == "live"
+    if only_live:
+        cards = [card for card in cards if card["live_count"]]
+    return render(
+        request,
+        "admin_published.html",
+        cards=cards,
+        total_projects=total_projects,
+        total_urls=total_urls,
+        live_urls=live_urls,
+        only_live=only_live,
+    )
 
 
 @app.get("/admin/audit", response_class=HTMLResponse)

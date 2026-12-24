@@ -9,7 +9,7 @@ from html.parser import HTMLParser
 
 from app import db, main, templates_repo
 
-from conftest import current_csrf, login_ok
+from conftest import create_user, current_csrf, login_ok
 
 
 def test_login_dashboard_and_workspace_status(cfg, client, fake_manager):
@@ -121,6 +121,7 @@ def test_admin_pages_render(cfg, client):
 
     for path in (
         "/admin/users",
+        "/admin/published",
         "/admin/settings",
         "/admin/templates",
         "/admin/skills",
@@ -355,6 +356,8 @@ def test_rendered_pages_have_no_nested_labels(cfg, client):
         "/account/skills",
         f"/projects/{project['id']}/env",
         "/admin/users",
+        "/admin/published",
+        "/admin/published?only=live",
         "/admin/settings",
         "/admin/templates",
         "/admin/templates?editing=new",
@@ -391,3 +394,30 @@ def test_audit_page_displays_jst(cfg, client):
     assert expected.endswith(" JST")
     assert expected in page.text
     assert raw not in page.text
+
+
+def test_admin_published_lists_all_users_previews(cfg, client, fake_manager):
+    login_ok(client)
+    admin_id = db.get_user_by_name("admin")["id"]
+    db.create_project(admin_id, "admin-only", "Admin Only App", "react-vite-fastapi", port_count=2)
+
+    alice_id = create_user("alice")
+    alice_project = db.get_default_project(alice_id)
+    ports = fake_manager.preview_ports(alice_project)
+    assert ports
+    live_port = ports[0]["port"]
+    db.record_probe(alice_project["id"], live_port, True, 200, "Alice API")
+    db.set_project_status(alice_project["id"], "running")
+
+    page = client.get("/admin/published")
+    assert page.status_code == 200
+    assert "alice" in page.text
+    assert "Alice API" in page.text
+    assert f"http://testserver:{live_port}" in page.text
+    assert "公開中" in page.text
+    assert "Admin Only App" in page.text
+
+    live_only = client.get("/admin/published?only=live")
+    assert live_only.status_code == 200
+    assert "Alice API" in live_only.text
+    assert "Admin Only App" not in live_only.text

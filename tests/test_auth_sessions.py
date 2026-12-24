@@ -136,6 +136,7 @@ def test_non_admin_cannot_access_admin_pages(client_factory, cfg):
     login_ok(user_client, "plainuser", "user-password-123")
     for path in (
         "/admin/users",
+        "/admin/published",
         "/admin/settings",
         "/admin/templates",
         "/admin/audit",
