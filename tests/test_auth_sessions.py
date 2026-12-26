@@ -103,6 +103,44 @@ def test_login_throttle_blocks_even_correct_password(client, monkeypatch):
     assert db.list_audit(action="login_throttled")
 
 
+def test_login_throttle_cleanup_preserves_existing_blocks(monkeypatch):
+    monkeypatch.setattr(main, "LOGIN_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(main, "LOGIN_MAX_TRACKED_KEYS", 5)
+    now = 1000.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    victim = "admin|10.0.0.1"
+    for _ in range(3):
+        main._login_failed(victim)
+    assert main._login_blocked(victim)
+
+    for index in range(20):
+        key = f"nobody-{index}|10.0.0.1"
+        assert not main._login_blocked(key)
+        main._login_failed(key)
+
+    assert main._login_blocked(victim)
+    now = 1061.0
+    assert not main._login_blocked(victim)
+
+
+def test_login_throttle_is_safe_under_concurrency(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(main, "LOGIN_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(main, "LOGIN_MAX_TRACKED_KEYS", 10)
+    monkeypatch.setattr(main.time, "monotonic", lambda: 1000.0)
+
+    def attempt(index: int):
+        key = f"user-{index % 40}|10.0.0.1"
+        main._login_failed(key)
+        main._login_blocked(key)
+        main._login_succeeded(key)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(attempt, range(400)))
+    assert not main._login_attempts
+
+
 def test_csrf_missing_or_mismatched_returns_400(client):
     missing = client.post(
         "/login",

@@ -304,6 +304,19 @@ def test_backup_metadata_uses_resolved_secrets_key_path(cfg, tmp_path, monkeypat
     assert (partial / "secrets-key").read_bytes() == b"resolved-key"
 
 
+def test_volume_restore_script_stages_extraction_before_swap():
+    script = backups._volume_restore_script(
+        "/portal-data/backups/stamp/volumes/v.tar.gz"
+    )
+    assert 'tar xzf /portal-data/backups/stamp/volumes/v.tar.gz -C "$stage"' in script
+    assert script.index("tar xzf") < script.index('for entry in "$target"/*')
+    assert "find /restore-target" not in script
+    restore_helper = script.split("restore_old() {", 1)[1].split("\n}", 1)[0]
+    assert 'mv -- "$entry" "$target"/' in restore_helper
+    assert 'rmdir -- "$old_dir"' in restore_helper
+    assert "rm -rf" not in restore_helper
+
+
 def test_restore_portal_db_ignores_unmanifested_secrets_key(cfg):
     from cryptography.fernet import Fernet
 

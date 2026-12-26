@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -237,6 +238,27 @@ def test_fk_cascade_deletes_user_children(cfg):
         assert conn.execute("SELECT COUNT(*) FROM projects WHERE user_id = ?", (uid,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM git_credentials WHERE user_id = ?", (uid,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM project_env").fetchone()[0] == 0
+
+
+def test_create_user_serializes_slots_and_separates_username_conflict(cfg):
+    names = [f"parallel-{index}" for index in range(6)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        ids = list(
+            pool.map(
+                lambda name: db.create_user(
+                    name, name, "password-1234", False, "nextjs", port_count=2
+                ),
+                names,
+            )
+        )
+    slots = sorted(int(db.get_user(uid)["slot"]) for uid in ids)
+    assert slots == list(range(2, 8))
+    base_ports = {int(db.get_default_project(uid)["base_port"]) for uid in ids}
+    assert len(base_ports) == len(ids)
+
+    with pytest.raises(db.UsernameTakenError):
+        db.create_user("parallel-0", "Dup", "password-1234", False, "nextjs", port_count=2)
+    assert db.get_user_by_name("parallel-0")["id"] == ids[0]
 
 
 def test_port_allocation_archive_and_restore(cfg):

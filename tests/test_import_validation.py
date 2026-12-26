@@ -2,13 +2,54 @@
 
 from __future__ import annotations
 
+import io
+import tarfile
+
 import pytest
 
-from app.docker_manager import DockerManager, WorkspaceError
+from app.docker_manager import DockerManager, WorkspaceError, _read_bundle_archive
 
 
 def _manager(cfg):
     return DockerManager(cfg, {})
+
+
+def _bundle_tar(entries: list[tuple[str, bytes | None, bytes]]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, kind, body in entries:
+            info = tarfile.TarInfo(name)
+            if kind == b"symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                archive.addfile(info)
+                continue
+            info.size = len(body)
+            archive.addfile(info, io.BytesIO(body))
+    return buffer.getvalue()
+
+
+def test_bundle_archive_requires_single_expected_file():
+    name = "devhub-bundle-demo.bundle"
+    valid = _bundle_tar([(name, b"file", b"# v2 git bundle\n")])
+    assert _read_bundle_archive(valid, name) == b"# v2 git bundle\n"
+
+    wrong_name = _bundle_tar([("other.bundle", b"file", b"data")])
+    with pytest.raises(WorkspaceError, match="archive layout"):
+        _read_bundle_archive(wrong_name, name)
+
+    multiple = _bundle_tar(
+        [
+            (name, b"file", b"data"),
+            ("extra.txt", b"file", b"extra"),
+        ]
+    )
+    with pytest.raises(WorkspaceError, match="archive layout"):
+        _read_bundle_archive(multiple, name)
+
+    symlink = _bundle_tar([(name, b"symlink", b"")])
+    with pytest.raises(WorkspaceError, match="archive layout"):
+        _read_bundle_archive(symlink, name)
 
 
 def test_valid_tar_listing_entries(cfg):

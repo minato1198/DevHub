@@ -632,6 +632,70 @@ def volume_labels(entry) -> dict[str, str]:
     }
 
 
+def _volume_restore_script(archive: str, target: str = "/restore-target") -> str:
+    """Build a restore script that extracts to a staging directory before swapping.
+
+    The original volume contents stay untouched if tar fails. Once extraction
+    succeeds, old entries are moved aside and staged entries are moved into
+    place on the same filesystem; any failure during the swap rolls back.
+    """
+    return f"""set -euo pipefail
+target={shlex.quote(target)}
+stage=$(mktemp -d "$target/.devhub-restore-stage.XXXXXX")
+cleanup() {{
+  rc=$?
+  if [ "${{stage:-}}" != "" ] && [ -d "$stage" ]; then
+    rm -rf -- "$stage" || true
+  fi
+  exit "$rc"
+}}
+trap cleanup EXIT
+tar xzf {shlex.quote(archive)} -C "$stage"
+old_dir=$(mktemp -d "$target/.devhub-restore-old.XXXXXX")
+shopt -s dotglob nullglob
+stage_name=${{stage##*/}}
+old_name=${{old_dir##*/}}
+restore_old() {{
+  local entry failed=0
+  for entry in "$old_dir"/*; do
+    if ! mv -- "$entry" "$target"/; then
+      failed=1
+    fi
+  done
+  # Remove only an emptied directory: if any original entry could not be
+  # moved back, keep it inside old_dir so no data is deleted.
+  rmdir -- "$old_dir" 2>/dev/null || true
+  return "$failed"
+}}
+for entry in "$target"/*; do
+  base=${{entry##*/}}
+  if [ "$base" = "$stage_name" ] || [ "$base" = "$old_name" ]; then
+    continue
+  fi
+  if ! mv -- "$entry" "$old_dir"/; then
+    restore_old || echo "rollback incomplete; original entries kept in $old_dir" >&2
+    exit 1
+  fi
+done
+for entry in "$stage"/*; do
+  if ! mv -- "$entry" "$target"/; then
+    for new_entry in "$target"/*; do
+      new_base=${{new_entry##*/}}
+      if [ "$new_base" = "$stage_name" ] || [ "$new_base" = "$old_name" ]; then
+        continue
+      fi
+      rm -rf -- "$new_entry" || true
+    done
+    restore_old || echo "rollback incomplete; original entries kept in $old_dir" >&2
+    exit 1
+  fi
+done
+rm -rf -- "$stage" "$old_dir"
+stage=""
+trap - EXIT
+"""
+
+
 def restore_volume(app, stamp: str, volume_name: str) -> None:
     """Restore one workspace volume from a verified backup."""
     directory, manifest = load_verified_manifest(stamp)
@@ -663,11 +727,6 @@ def restore_volume(app, stamp: str, volume_name: str) -> None:
         raise
     rel_dir = _backup_rel_to_data()
     archive = f"/portal-data/{rel_dir}/{stamp}/{item_path}"
-    script = (
-        "set -e\n"
-        "find /restore-target -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n"
-        f"tar xzf {shlex.quote(archive)} -C /restore-target"
-    )
     volumes_map = {
         portal_mount["source"]: _mount_spec(portal_mount, "/portal-data", "ro"),
         volume_name: {"bind": "/restore-target", "mode": "rw"},
@@ -675,7 +734,7 @@ def restore_volume(app, stamp: str, volume_name: str) -> None:
     _run_helper(
         client,
         name=f"devhub-restore-{stamp}-{volume_name}"[:120],
-        script=script,
+        script=_volume_restore_script(archive),
         volumes=volumes_map,
     )
 

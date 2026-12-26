@@ -425,7 +425,9 @@ def capacity_block(request: Request, workspace, settings: dict) -> str | None:
 # enough to keep a LAN client from grinding through passwords.
 LOGIN_WINDOW_SECONDS = 60.0
 LOGIN_MAX_ATTEMPTS = 10
+LOGIN_MAX_TRACKED_KEYS = 4096
 _login_attempts: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
 
 
 def _login_key(request: Request, username: str) -> str:
@@ -433,20 +435,48 @@ def _login_key(request: Request, username: str) -> str:
     return f"{username}|{client}"
 
 
+def _prune_login_attempts(now: float) -> None:
+    """Drop expired attempts. Caller must hold _login_lock."""
+    for key in list(_login_attempts):
+        attempts = [t for t in _login_attempts[key] if now - t < LOGIN_WINDOW_SECONDS]
+        if attempts:
+            _login_attempts[key] = attempts
+        else:
+            _login_attempts.pop(key, None)
+
+
 def _login_blocked(key: str) -> bool:
     now = time.monotonic()
-    attempts = [t for t in _login_attempts.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
-    if attempts:
-        _login_attempts[key] = attempts
-    else:
-        _login_attempts.pop(key, None)
-    if len(_login_attempts) > 4096:
-        _login_attempts.clear()
+    with _login_lock:
+        attempts = [t for t in _login_attempts.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+        if attempts:
+            _login_attempts[key] = attempts
+        else:
+            _login_attempts.pop(key, None)
+        if len(_login_attempts) > LOGIN_MAX_TRACKED_KEYS:
+            _prune_login_attempts(now)
+            # If fresh keys still exceed the cap, evict the oldest entries that are
+            # not currently blocked instead of clearing everyone's lockouts.
+            while len(_login_attempts) > LOGIN_MAX_TRACKED_KEYS:
+                evictable = [
+                    k for k, values in _login_attempts.items()
+                    if len(values) < LOGIN_MAX_ATTEMPTS
+                ]
+                if not evictable:
+                    break
+                oldest = min(evictable, key=lambda k: _login_attempts[k][0])
+                _login_attempts.pop(oldest, None)
     return len(attempts) >= LOGIN_MAX_ATTEMPTS
 
 
 def _login_failed(key: str) -> None:
-    _login_attempts.setdefault(key, []).append(time.monotonic())
+    with _login_lock:
+        _login_attempts.setdefault(key, []).append(time.monotonic())
+
+
+def _login_succeeded(key: str) -> None:
+    with _login_lock:
+        _login_attempts.pop(key, None)
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -472,7 +502,7 @@ def login(request: Request, username: str = Form(""), password: str = Form(""), 
         _login_failed(key)
         db.audit("anonymous", "login_failed", username)
         return render(request, "login.html", error="ユーザー名またはパスワードが違います。")
-    _login_attempts.pop(key, None)
+    _login_succeeded(key)
     request.session.clear()
     request.session["uid"] = user["id"]
     request.session["sv"] = int(user["session_version"] or 0)
@@ -1744,8 +1774,16 @@ def admin_create_user(
             template_id,
             port_count=preview_span(request.app.state.templates_map[template_id]),
         )
-    except sqlite3.IntegrityError:
+    except db.UsernameTakenError:
         return render(request, "error.html", title="作成できません", detail=f"{username} は既に存在します。", back="/admin/users")
+    except sqlite3.IntegrityError:
+        return render(
+            request,
+            "error.html",
+            title="作成できません",
+            detail="ユーザー情報の競合により作成できませんでした。もう一度お試しください。",
+            back="/admin/users",
+        )
     except db.PortRangeError as exc:
         return render(request, "error.html", title="ポートを確保できません", detail=str(exc), back="/admin/users")
     return RedirectResponse(f"/admin/users?msg={username} を作成しました", status_code=303)

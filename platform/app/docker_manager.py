@@ -61,6 +61,23 @@ class WorkspaceError(RuntimeError):
     pass
 
 
+def _read_bundle_archive(payload: bytes, expected_name: str) -> bytes:
+    """Read the single expected bundle member returned by Docker get_archive."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+            members = tar.getmembers()
+            if (
+                len(members) != 1
+                or not members[0].isfile()
+                or members[0].name != expected_name
+            ):
+                raise WorkspaceError("could not read the bundle file: unexpected archive layout")
+            handle = tar.extractfile(members[0])
+            return handle.read() if handle is not None else b""
+    except (tarfile.TarError, OSError) as exc:
+        raise WorkspaceError(f"could not read the bundle file: {exc}") from exc
+
+
 class DockerManager:
     def __init__(self, cfg, templates: dict[str, dict]):
         self.cfg = cfg
@@ -802,12 +819,8 @@ class DockerManager:
                 container.exec_run(["bash", "-lc", f"rm -f {tmp}"], user="dev", demux=False)
             except (NotFound, APIError, DockerException):
                 pass
-        try:
-            tar = tarfile.open(fileobj=io.BytesIO(payload))
-            member = next((m for m in tar.getmembers() if m.isfile()), None)
-            data = tar.extractfile(member).read() if member else b""
-        except (tarfile.TarError, OSError) as exc:
-            raise WorkspaceError(f"could not read the bundle file: {exc}") from exc
+        expected_name = f"devhub-bundle-{project['slug']}.bundle"
+        data = _read_bundle_archive(payload, expected_name)
         if not data.startswith(b"# v2 git bundle"):
             raise WorkspaceError("bundle file is not a git bundle")
         if len(data) > IMPORT_MAX_BYTES:
@@ -1084,9 +1097,11 @@ class DockerManager:
             if not line.lower().startswith("set-cookie:"):
                 continue
             name, _, value = line.split(":", 1)[1].strip().partition("=")
-            value = value.split(";")[0].strip()
             if name != expected_name:
-                raise WorkspaceError(f"unexpected session cookie name: {name[:64]}")
+                # Only the expected OpenCode cookie is ever returned to the
+                # browser, so unrelated Set-Cookie headers are harmless.
+                continue
+            value = value.split(";")[0].strip()
             if not value or not COOKIE_VALUE_RE.fullmatch(value):
                 raise WorkspaceError("session cookie value was not usable")
             return name, value

@@ -29,6 +29,7 @@ os.environ["SESSION_SECRET"] = "pytest-session-secret-not-a-real-secret"
 os.environ.setdefault("DEVHUB_ADMIN_USER", "admin")
 os.environ.setdefault("DEVHUB_ADMIN_NAME", "Administrator")
 os.environ.pop("DEVHUB_METRICS_TOKEN", None)
+os.environ.pop("DEVHUB_PUBLIC_HOST", None)
 if str(ROOT / "platform") not in sys.path:
     sys.path.insert(0, str(ROOT / "platform"))
 
@@ -272,6 +273,7 @@ def cfg(tmp_path, monkeypatch):
     shutil.copytree(ROOT / "templates", templates_dir)
 
     monkeypatch.setattr(cfg_obj, "PUBLIC_HOST", "")
+    monkeypatch.setitem(db.DEFAULT_SETTINGS, "public_host", "")
     monkeypatch.setattr(cfg_obj, "DATA_DIR", data)
     monkeypatch.setattr(cfg_obj, "DB_PATH", data / "portal.db")
     monkeypatch.setattr(cfg_obj, "SECRET_FILE", data / "session-secret")

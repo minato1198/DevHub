@@ -39,6 +39,10 @@ class PortRangeError(RuntimeError):
     """The user's port block has no room left for another project."""
 
 
+class UsernameTakenError(ValueError):
+    """The requested username is already in use."""
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -504,7 +508,13 @@ def create_user(
     template_id: str,
     port_count: int = 2,
 ) -> int:
+    password_hash = auth.hash_password(password)
     with connect() as conn:
+        # Serialize slot selection and insertion so concurrent creations cannot
+        # pick the same MAX(slot)+1 value.
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+            raise UsernameTakenError(username)
         slot = conn.execute("SELECT COALESCE(MAX(slot), 0) + 1 AS slot FROM users").fetchone()["slot"]
         conn.execute(
             """INSERT INTO users(username, display_name, password_hash, is_admin, slot, template_id, created_at)
@@ -512,7 +522,7 @@ def create_user(
             (
                 username,
                 display_name or username,
-                auth.hash_password(password),
+                password_hash,
                 int(is_admin),
                 slot,
                 template_id,

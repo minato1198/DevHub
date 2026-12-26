@@ -5,11 +5,20 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import sqlite3
 from html.parser import HTMLParser
 
 from app import db, main, templates_repo
 
-from conftest import create_user, current_csrf, login_ok
+from conftest import (
+    FakeClient,
+    FakeContainer,
+    FakeDockerManager,
+    FakeExecResult,
+    create_user,
+    current_csrf,
+    login_ok,
+)
 
 
 def test_login_dashboard_and_workspace_status(cfg, client, fake_manager):
@@ -254,6 +263,74 @@ def test_dashboard_with_running_workspace_and_projects(cfg, client, fake_manager
     assert legacy.status_code == 303
     assert "opencode=cookie-value" in legacy.headers["set-cookie"]
     assert legacy.headers["location"].endswith("/?session=sed-1")
+
+
+def test_pair_cookie_skips_unrelated_set_cookie_headers(cfg):
+    from app.docker_manager import DockerManager
+
+    fake_manager = FakeDockerManager({}, cfg)
+    container = FakeContainer("devhub-ws-alice")
+    fake_manager.containers[container.name] = container
+    manager = DockerManager(
+        cfg,
+        {
+            "tpl": {
+                "id": "tpl",
+                "ports": [{"name": "OpenCode", "container": 4096, "offset": 0}],
+            }
+        },
+    )
+    manager._client = FakeClient(fake_manager)
+
+    def handler(call):
+        if call["command"][0] == "opencode":
+            return FakeExecResult(0, b"http://127.0.0.1:30000/auth/connect/code123")
+        return FakeExecResult(
+            0,
+            b"HTTP/1.1 200 OK\r\n"
+            b"Set-Cookie: session=portal-value; Path=/\r\n"
+            b"Set-Cookie: opencode_session_30000=token-123; Path=/\r\n",
+        )
+
+    container.exec_handler = handler
+    ws = {
+        "template_id": "tpl",
+        "container_name": container.name,
+        "base_port": 30000,
+        "opencode_password": "pw",
+    }
+    assert manager.pair_cookie(ws, "127.0.0.1") == (
+        "opencode_session_30000",
+        "token-123",
+    )
+
+
+def test_admin_create_user_distinguishes_duplicate_from_conflict(cfg, client, monkeypatch):
+    login_ok(client)
+    token = current_csrf(client, "/admin/users")
+    data = {
+        "csrf": token,
+        "username": "admin",
+        "display_name": "Admin",
+        "password": "password-1234",
+        "template_id": "react-vite-fastapi",
+    }
+    duplicate = client.post("/admin/users", data=data, follow_redirects=False)
+    assert duplicate.status_code == 200
+    assert "既に存在します" in duplicate.text
+
+    def fail(*args, **kwargs):
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: users.slot")
+
+    monkeypatch.setattr(db, "create_user", fail)
+    conflict = client.post(
+        "/admin/users",
+        data={**data, "username": "new-user"},
+        follow_redirects=False,
+    )
+    assert conflict.status_code == 200
+    assert "既に存在します" not in conflict.text
+    assert "競合" in conflict.text
 
 
 def test_session_link_url_encodes_session_id(cfg):

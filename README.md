@@ -399,7 +399,7 @@ wsl -d devhub -u dev -- docker run --rm --entrypoint bash -v devhub_devhub-porta
 
 管理者専用・CSRF 必須です。復元前に manifest の sha256 とパスを検証し、改ざん・欠損があれば拒否します。
 
-- **ユーザー volume の復元**: `/admin/backups` の「volume を復元」で対象 volume と確認チェックを入れます。対象ユーザーのコンテナが running の場合は拒否されます（先に停止）。存在しない volume は manifest のラベル付きで再作成してから、中身を空にして tar を展開します。バックアップ以後の変更は失われます。
+- **ユーザー volume の復元**: `/admin/backups` の「volume を復元」で対象 volume と確認チェックを入れます。対象ユーザーのコンテナが running の場合は拒否されます（先に停止）。存在しない volume は manifest のラベル付きで再作成してから、一時領域に tar を展開します。展開が成功してから既存内容と差し替え、途中で失敗した場合は元の内容を復元します。バックアップ以後の変更は失われます。
 - **ポータル DB の復元**: `confirm_stamp` に stamp と完全一致する文字列を入力します。バックアップ DB の `integrity_check` とスキーマバージョン、`secrets-key` の有無（Git 認証情報があるのに鍵が無い場合は拒否）を検証し、**復元前に現行状態の自動バックアップを 1 件作成**したうえで、`portal.db` と `secrets-key` を戻し、テンプレートとスキーマを再読込します。`session-secret` は上書きしないため管理者の現在のログインは維持されます。実行中リクエストと競合し得るので、**メンテナンス時間帯に実行**してください。
 - **オフライン復元手順（portal 自体が起動しない場合）**: portal を停止し、`devhub/base:latest` helper でポータルデータ volume と各 volume を直接戻します。DB と鍵はポータルデータ volume の `/portal-data/` に、volume は `/portal-data/backups/<stamp>/volumes/<volume>.tar.gz` にあります（stamp・volume 名は実際のものに置換）。
 
