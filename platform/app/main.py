@@ -28,7 +28,7 @@ from fastapi.templating import Jinja2Templates
 from docker.errors import DockerException, NotFound
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import auth, backups, db, git_auth, health, notifier, skills
+from . import auth, backups, db, git_auth, health, llm_config, notifier, skills
 from . import secrets as secret_store
 from .config import settings as cfg
 from .docker_manager import (
@@ -881,7 +881,11 @@ def dashboard(request: Request):
     context["ready"] = live == "running" and manager(request).is_ready(workspace)
     context["projects"] = project_cards(request, user)
     context["running_count"] = len(manager(request).running_workspaces())
-    context["running_limit"] = running_limit(db.get_settings())
+    dashboard_settings = db.get_settings()
+    context["running_limit"] = running_limit(dashboard_settings)
+    context["llm_models"], context["llm_default_model"] = llm_config.resolve_models(
+        dashboard_settings
+    )
     return render(request, "dashboard.html", **context)
 
 
@@ -1963,10 +1967,13 @@ def admin_settings(request: Request):
     settings = dict(db.get_settings())
     secret_set = bool(settings.get("notify_webhook_secret"))
     settings["notify_webhook_secret"] = ""
+    models, default_model = llm_config.resolve_models(settings)
     return render(
         request,
         "admin_settings.html",
         settings=settings,
+        llm_models=models,
+        llm_default_model=default_model,
         webhook_secret_set=secret_set,
     )
 
@@ -2412,35 +2419,46 @@ def _is_int_in(raw: str, low: int, high: int) -> bool:
 
 
 @app.post("/admin/settings")
-def admin_save_settings(
-    request: Request,
-    public_host: str = Form(""),
-    idle_minutes: str = Form("60"),
-    max_running_workspaces: str = Form("8"),
-    llm_base_url: str = Form(""),
-    llm_model_id: str = Form("coder"),
-    llm_model_name: str = Form(""),
-    llm_api_key: str = Form(""),
-    llm_context: str = Form("32768"),
-    llm_output: str = Form("8192"),
-    llm_provider_name: str = Form("Local LLM"),
-    llm_tools: str = Form("true"),
-    llm_reasoning: str = Form("false"),
-    llm_vision: str = Form("false"),
-    llm_local_only: str = Form("true"),
-    notify_webhook_url: str = Form(""),
-    notify_webhook_secret: str = Form(""),
-    notify_webhook_secret_clear: str = Form(""),
-    notify_events: str = Form(""),
-    disk_warn_percent: str = Form(""),
-    disk_critical_free_mb: str = Form(""),
-    backup_stale_hours: str = Form(""),
-    workspace_memory: str = Form(""),
-    workspace_cpus: str = Form(""),
-    workspace_pids: str = Form(""),
-    restart_running: str = Form(""),
-    csrf: str = Form(""),
-):
+async def admin_save_settings(request: Request):
+    form = await request.form()
+
+    def text(name: str, default: str = "") -> str:
+        if name not in form:
+            return default
+        value = form.get(name)
+        return default if value is None else str(value)
+
+    csrf = text("csrf")
+    public_host = text("public_host")
+    idle_minutes = text("idle_minutes", "60")
+    max_running_workspaces = text("max_running_workspaces", "8")
+    llm_base_url = text("llm_base_url")
+    llm_model_id = text("llm_model_id", "coder")
+    llm_model_name = text("llm_model_name")
+    llm_api_key = text("llm_api_key")
+    llm_context = text("llm_context", "32768")
+    llm_output = text("llm_output", "8192")
+    llm_provider_name = text("llm_provider_name", "Local LLM")
+    llm_tools = text("llm_tools", "true")
+    llm_reasoning = text("llm_reasoning", "false")
+    llm_vision = text("llm_vision", "false")
+    llm_local_only = text("llm_local_only", "true")
+    notify_webhook_url = text("notify_webhook_url")
+    notify_webhook_secret = text("notify_webhook_secret")
+    notify_webhook_secret_clear = text("notify_webhook_secret_clear")
+    notify_events = (
+        ",".join(str(v) for v in form.getlist("notify_events"))
+        if "notify_events" in form
+        else ""
+    )
+    disk_warn_percent = text("disk_warn_percent")
+    disk_critical_free_mb = text("disk_critical_free_mb")
+    backup_stale_hours = text("backup_stale_hours")
+    workspace_memory = text("workspace_memory")
+    workspace_cpus = text("workspace_cpus")
+    workspace_pids = text("workspace_pids")
+    restart_running = text("restart_running")
+
     check_csrf(request, csrf)
     admin = require_admin(request)
     public_host_value = public_host.strip()
@@ -2462,6 +2480,68 @@ def admin_save_settings(
             back="/admin/settings",
         )
     existing_settings = db.get_settings()
+    if "llm_base_url" not in form:
+        llm_base_url = existing_settings.get("llm_base_url", "")
+    if "llm_api_key" not in form:
+        llm_api_key = existing_settings.get("llm_api_key", "")
+    if "llm_provider_name" not in form:
+        llm_provider_name = existing_settings.get("llm_provider_name", "Local LLM")
+    if "llm_local_only" not in form:
+        llm_local_only = existing_settings.get("llm_local_only", "true")
+    existing_models, existing_default = llm_config.resolve_models(existing_settings)
+    if "llm_model_row_id" in form:
+        models, model_error = llm_config.parse_model_rows(
+            [str(v) for v in form.getlist("llm_model_row_id")],
+            [str(v) for v in form.getlist("llm_model_row_name")],
+            [str(v) for v in form.getlist("llm_model_row_context")],
+            [str(v) for v in form.getlist("llm_model_row_output")],
+            [str(v) for v in form.getlist("llm_model_row_tools")],
+            [str(v) for v in form.getlist("llm_model_row_reasoning")],
+            [str(v) for v in form.getlist("llm_model_row_vision")],
+        )
+        if model_error:
+            return render(
+                request,
+                "error.html",
+                title="モデル設定を保存できませんでした",
+                detail=model_error,
+                back="/admin/settings",
+            )
+        requested_default = text("llm_default_model").strip()
+        default_model_id = (
+            requested_default
+            if any(model["id"] == requested_default for model in models)
+            else models[0]["id"]
+        )
+    elif "llm_model_id" in form and not form.get("llm_models_present"):
+        # Older clients posted the single-model fields directly.
+        candidate = dict(existing_settings)
+        candidate.update(
+            {
+                "llm_model_id": llm_model_id,
+                "llm_model_name": llm_model_name,
+                "llm_context": llm_context,
+                "llm_output": llm_output,
+                "llm_tools": llm_tools,
+                "llm_reasoning": llm_reasoning,
+                "llm_vision": llm_vision,
+            }
+        )
+        model = llm_config.normalize_model(llm_config.legacy_model(candidate))
+        if model is None:
+            models, default_model_id = existing_models, existing_default
+        else:
+            models, default_model_id = [model], model["id"]
+    else:
+        # Partial POSTs without the model table keep the configured models.
+        models, default_model_id = existing_models, existing_default
+    default_model = next(model for model in models if model["id"] == default_model_id)
+    if "llm_model_discovery" in form:
+        discovery = text("llm_model_discovery").strip().lower()
+        if discovery not in llm_config.DISCOVERY_FORMATS:
+            discovery = llm_config.resolve_discovery(existing_settings)
+    else:
+        discovery = llm_config.resolve_discovery(existing_settings)
     existing_secret = existing_settings.get("notify_webhook_secret", "")
     if notify_webhook_secret_clear.strip().lower() in {"1", "true", "on", "yes"}:
         secret_value = ""
@@ -2520,15 +2600,17 @@ def admin_save_settings(
         "idle_minutes": str(idle),
         "max_running_workspaces": str(max_running),
         "llm_base_url": llm_base_url.strip(),
-        "llm_model_id": llm_model_id.strip() or "coder",
-        "llm_model_name": llm_model_name.strip(),
+        "llm_models": llm_config.models_env_json(models),
+        "llm_model_discovery": discovery,
+        "llm_model_id": default_model_id,
+        "llm_model_name": default_model["name"],
         "llm_api_key": llm_api_key.strip(),
-        "llm_context": llm_context.strip() or "32768",
-        "llm_output": llm_output.strip() or "8192",
+        "llm_context": str(default_model["context"]),
+        "llm_output": str(default_model["output"]),
         "llm_provider_name": llm_provider_name.strip() or "Local LLM",
-        "llm_tools": "true" if llm_tools in {"true", "on", "1"} else "false",
-        "llm_reasoning": "true" if llm_reasoning in {"true", "on", "1"} else "false",
-        "llm_vision": "true" if llm_vision in {"true", "on", "1"} else "false",
+        "llm_tools": "true" if default_model["tools"] else "false",
+        "llm_reasoning": "true" if default_model["reasoning"] else "false",
+        "llm_vision": "true" if default_model["vision"] else "false",
         "llm_local_only": "true" if llm_local_only in {"true", "on", "1"} else "false",
         "notify_webhook_url": url_value,
         "notify_webhook_secret": secret_value,

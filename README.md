@@ -257,23 +257,45 @@ volume は保持されます。
 ポータルはローカルに無いイメージを pull します。CI では `base` → 各テンプレートの順に
 ビルドして push してください（レジストリは未決定）。
 
-## ローカルLLM
+## ローカルLLM / OpenAI互換プロキシ
 
 管理者の「設定」画面、または `.env` で設定します。実際のアドレスは `.env` だけに置き、
 リポジトリには文書用の予約アドレス（RFC 5737 の `192.0.2.0/24`）を例として載せます。
+LiteLLM などの OpenAI 互換プロキシを `LLM_BASE_URL` に指定できます。
 
 ```
-LLM_BASE_URL=http://192.0.2.10:8080/v1      # OpenAI 互換（auth なし）
-LLM_MODEL_ID=qwen3.8-flash-next-iq3_xxs     # 上流に送るモデルID
-LLM_MODEL_NAME=Qwen3.8 Flash Next           # 画面表示名
+LLM_BASE_URL=http://192.0.2.10:8080/v1      # LiteLLM 等の OpenAI 互換（auth なしなら API キー空）
+LLM_MODEL_ID=qwen3.8-flash-next-iq3_xxs     # 既定モデル（上流に送るモデルID）
+LLM_MODEL_NAME=Qwen3.8 Flash Next           # 表示名
 LLM_API_KEY=
 LLM_CONTEXT=131072
 LLM_OUTPUT=32000
 LLM_TOOLS=true
 LLM_REASONING=true                          # reasoning_content を返すモデル
 LLM_VISION=true                             # 画像入力を許可
+LLM_MODEL_DISCOVERY=openai                  # off / openai (/models) / litellm (/v1/model/info)
 LLM_LOCAL_ONLY=true                         # OpenCode 組み込みの外部プロバイダを隠す
 ```
+
+### 複数モデルとプロキシのモデル自動検出
+
+管理画面の「ローカルLLM / プロキシ（OpenAI互換）」では、モデルを複数行（モデルID・表示名・
+コンテキスト長・最大出力・ツール/推論/画像の能力）登録し、デフォルトモデルを選択できます。
+OpenCode の `/models` から `local/<モデルID>` を選べます。`.env` や API から一括指定する場合は
+`LLM_MODELS` に JSON 配列を渡します（モデルごとの `tools` / `reasoning` / `vision` を含む）。
+
+`LLM_MODEL_DISCOVERY` を有効にすると、`opencode.json` の `providers.local` に OpenCode の
+gateway model discovery (`discovery.format`) が入り、プロキシが公開するモデルも OpenCode の
+`/models` に追加表示されます（OpenCode が約10分ごとに更新）。
+
+- `openai`: OpenAI 互換の `<baseURL>/models` を読みます（Base URL に `/v1` を含めます）。
+- `litellm`: LiteLLM の `/v1/model/info` を読み、コンテキスト長・出力上限・ツール/画像/推論の
+  能力も取得します（読めないキーでは `/v1/models` にフォールバック）。
+- `off`: 自動検出せず、管理画面で明示したモデルだけを表示します。
+
+明示登録したモデルの能力・上限は検出結果より優先されます。既定は `openai`（`.env` の
+`LLM_MODEL_DISCOVERY` で変更可）です。複数モデル対応は `base/configure.py` の更新を含むため、
+既存環境では `scripts/build-images.sh` でイメージを再ビルドしてからワークスペースを再起動してください。
 
 `LLM_REASONING` と `LLM_VISION` はモデルの能力に合わせて設定します。有効にすると
 生成される `opencode.json` の `capabilities` が次のようになります。
@@ -289,12 +311,14 @@ LLM_LOCAL_ONLY=true                         # OpenCode 組み込みの外部プ�
 
 コンテナ起動時に `configure.py` が `~/.config/opencode/opencode.json` を生成し、
 `@opencode/ai/providers/openai-compatible` のカスタムプロバイダ `local` として登録します。
-モデルは `local/<LLM_MODEL_ID>` で参照されます（`opencode models` で確認できます）。
+既定モデルは `model: "local/<LLM_MODEL_ID>"`、登録モデルは `local/<モデルID>` で参照されます
+（`opencode models` で確認できます）。
 
 `LLM_LOCAL_ONLY` は既定で `true` です。有効だと `opencode.json` に
 `"enabled_providers": ["local"]` が入り、OpenCode 組み込みの外部プロバイダ
-（`opencode/*` など）が選べなくなります。`opencode models` は `local/<LLM_MODEL_ID>`
-だけを返します。外部プロバイダも使いたい場合は管理画面の「ローカルLLMのみ許可」を
+（`opencode/*` など）が選べなくなります。`opencode models` は `local` プロバイダの
+登録モデル（自動検出が有効ならプロキシ公開モデルも含む）だけを返します。
+外部プロバイダも使いたい場合は管理画面の「ローカルLLMのみ許可」を
 無効にしてください（社内 LAN 外へ出るため、運用方針とあわせて判断してください）。
 
 `/v1/models` が返す `max_model_len` が 262144 でも、メモリ余裕を見て

@@ -212,6 +212,8 @@ DEFAULT_SETTINGS = {
     "llm_reasoning": cfg.LLM_REASONING,
     "llm_vision": cfg.LLM_VISION,
     "llm_local_only": cfg.LLM_LOCAL_ONLY,
+    "llm_models": cfg.LLM_MODELS,
+    "llm_model_discovery": cfg.LLM_MODEL_DISCOVERY,
     "notify_webhook_url": "",
     "notify_webhook_secret": "",
     "notify_events": "idle_stop,start_blocked,probe_down",

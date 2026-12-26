@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 import docker
 from docker.errors import APIError, DockerException, NotFound
 
-from . import db
+from . import db, llm_config
 from .templates_repo import OPENCODE_PORT
 
 log = logging.getLogger("devhub.docker")
@@ -114,18 +114,24 @@ class DockerManager:
     def _workspace_env(self, ws, template: dict, settings: dict, public_host: str = "") -> dict[str, str]:
         env = {str(k): str(v) for k, v in template.get("env", {}).items()}
         host = (public_host or settings.get("public_host") or "localhost").strip().lower()
+        models, default_id = llm_config.resolve_models(settings)
+        default_model = next(model for model in models if model["id"] == default_id)
+        # Legacy single-model variables mirror the default model so older
+        # configure.py copies and sidecars keep working; LLM_MODELS carries all.
         env.update(
             {
                 "LLM_BASE_URL": settings.get("llm_base_url", ""),
-                "LLM_MODEL_ID": settings.get("llm_model_id", "coder"),
-                "LLM_MODEL_NAME": settings.get("llm_model_name", ""),
+                "LLM_MODELS": llm_config.models_env_json(models),
+                "LLM_MODEL_DISCOVERY": llm_config.resolve_discovery(settings),
+                "LLM_MODEL_ID": default_id,
+                "LLM_MODEL_NAME": default_model["name"],
                 "LLM_API_KEY": settings.get("llm_api_key", ""),
-                "LLM_CONTEXT": settings.get("llm_context", "32768"),
-                "LLM_OUTPUT": settings.get("llm_output", "8192"),
+                "LLM_CONTEXT": str(default_model["context"]),
+                "LLM_OUTPUT": str(default_model["output"]),
                 "LLM_PROVIDER_NAME": settings.get("llm_provider_name", "Local LLM"),
-                "LLM_TOOLS": settings.get("llm_tools", "true"),
-                "LLM_REASONING": settings.get("llm_reasoning", "false"),
-                "LLM_VISION": settings.get("llm_vision", "false"),
+                "LLM_TOOLS": "true" if default_model["tools"] else "false",
+                "LLM_REASONING": "true" if default_model["reasoning"] else "false",
+                "LLM_VISION": "true" if default_model["vision"] else "false",
                 "LLM_LOCAL_ONLY": settings.get("llm_local_only", "true"),
             }
         )

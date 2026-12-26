@@ -244,6 +244,65 @@ def write_agents_md(workspace: Path) -> None:
     print(f"wrote {path}")
 
 
+def _bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes", "on"}:
+        return True
+    if text in {"false", "0", "no", "off"}:
+        return False
+    return default
+
+
+def _int(value, default: int, low: int, high: int) -> int:
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return number if low <= number <= high else default
+
+
+def parse_models(raw: str) -> list[dict]:
+    """Parse LLM_MODELS JSON into validated per-model config entries."""
+    if not raw.strip():
+        return []
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    models: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        if (
+            not model_id
+            or len(model_id) > 256
+            or model_id in seen
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch == "#" for ch in model_id)
+        ):
+            continue
+        seen.add(model_id)
+        models.append(
+            {
+                "id": model_id,
+                "name": str(item.get("name") or "").strip() or model_id,
+                "context": _int(item.get("context"), 32768, 1024, 1048576),
+                "output": _int(item.get("output"), 8192, 256, 262144),
+                "tools": _bool(item.get("tools"), True),
+                "reasoning": _bool(item.get("reasoning"), False),
+                "vision": _bool(item.get("vision"), False),
+            }
+        )
+        if len(models) >= 64:
+            break
+    return models
+
+
 def main() -> None:
     home = Path(os.environ.get("HOME", "/home/dev"))
     config_dir = home / ".config" / "opencode"
@@ -257,42 +316,60 @@ def main() -> None:
     model_id = env("LLM_MODEL_ID", "coder") or "coder"
     model_name = env("LLM_MODEL_NAME", model_id) or model_id
     api_key = env("LLM_API_KEY")
-    tools = env("LLM_TOOLS", "true").lower() == "true"
-    vision = env("LLM_VISION", "false").lower() == "true"
-    reasoning = env("LLM_REASONING", "false").lower() == "true"
+    models = parse_models(os.environ.get("LLM_MODELS", ""))
+    if not models:
+        # Backward compatibility with single-model environments / old portal.
+        models = [
+            {
+                "id": model_id,
+                "name": model_name,
+                "context": _int(env("LLM_CONTEXT", "32768"), 32768, 1024, 1048576),
+                "output": _int(env("LLM_OUTPUT", "8192"), 8192, 256, 262144),
+                "tools": _bool(env("LLM_TOOLS", "true"), True),
+                "reasoning": _bool(env("LLM_REASONING", "false"), False),
+                "vision": _bool(env("LLM_VISION", "false"), False),
+            }
+        ]
 
     config: dict = {"$schema": "https://opencode.ai/config.json"}
 
     if base_url:
         settings: dict = {"baseURL": base_url}
-        capabilities: dict = {
-            "tools": tools,
-            "input": ["text", "image"] if vision else ["text"],
-            "output": ["text"],
-        }
-        if reasoning:
-            capabilities["reasoning"] = {"supported": True}
+        provider_models: dict = {}
+        for model in models:
+            capabilities: dict = {
+                "tools": model["tools"],
+                "input": ["text", "image"] if model["vision"] else ["text"],
+                "output": ["text"],
+            }
+            if model["reasoning"]:
+                capabilities["reasoning"] = {"supported": True}
+            provider_models[model["id"]] = {
+                "name": model["name"],
+                "modelID": model["id"],
+                "capabilities": capabilities,
+                "limit": {
+                    "context": model["context"],
+                    "output": model["output"],
+                },
+            }
         provider: dict = {
             "name": env("LLM_PROVIDER_NAME", "Local LLM"),
             "package": "@opencode/ai/providers/openai-compatible",
             "settings": settings,
-            "models": {
-                model_id: {
-                    "name": model_name,
-                    "modelID": model_id,
-                    "capabilities": capabilities,
-                    "limit": {
-                        "context": int(env("LLM_CONTEXT", "32768")),
-                        "output": int(env("LLM_OUTPUT", "8192")),
-                    },
-                }
-            },
+            "models": provider_models,
         }
+        discovery = env("LLM_MODEL_DISCOVERY", "openai").lower()
+        if discovery in {"openai", "litellm"}:
+            # Gateway model discovery lists every model the proxy publishes;
+            # explicit models above win for capabilities and limits.
+            provider["discovery"] = {"format": discovery}
         if api_key:
             provider["env"] = ["LLM_API_KEY"]
             settings["apiKey"] = "{env:LLM_API_KEY}"
+        default_model = model_id if model_id in provider_models else next(iter(provider_models))
         config["providers"] = {"local": provider}
-        config["model"] = f"local/{model_id}"
+        config["model"] = f"local/{default_model}"
         if env("LLM_LOCAL_ONLY", "true").lower() == "true":
             # Hide the built-in providers so users cannot reach external models.
             config["enabled_providers"] = ["local"]

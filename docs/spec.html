@@ -614,7 +614,7 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
       <path class="ln" d="M860 96 L860 140"/>
       <rect class="box" x="700" y="140" width="240" height="56"/><text class="t" x="712" y="162">configure.py</text><text class="s" x="712" y="180">起動ごとに /home/dev/.config で実行</text>
       <path class="ln" d="M700 168 L670 168"/>
-      <rect class="box vol" x="430" y="140" width="240" height="56"/><text class="t" x="442" y="162">opencode.json</text><text class="s" x="442" y="180">providers.local / enabled_providers</text>
+      <rect class="box vol" x="430" y="140" width="240" height="56"/><text class="t" x="442" y="162">opencode.json</text><text class="s" x="442" y="180">providers.local (models / discovery)</text>
       <path class="ln" d="M430 168 L400 168"/>
       <rect class="box" x="200" y="140" width="200" height="56"/><text class="t" x="212" y="162">OpenCode サーバー</text><text class="s" x="212" y="180">:4096 でモデルを利用</text>
       <path class="ln" d="M300 196 L300 224"/>
@@ -630,10 +630,12 @@ exec opencode serve --hostname 0.0.0.0 --port 4096 --service</code></pre>
     <tbody>
       <tr><td><code>OPENCODE_PASSWORD</code></td><td>作成時に生成</td><td>OpenCode サーバーの Basic 認証</td></tr>
       <tr><td><code>LLM_BASE_URL</code></td><td>空</td><td>空ならプロバイダを定義しない (モデルなしで起動)</td></tr>
-      <tr><td><code>LLM_MODEL_ID</code> / <code>LLM_MODEL_NAME</code></td><td><code>coder</code> / 空</td><td>モデル ID と表示名</td></tr>
+      <tr><td><code>LLM_MODELS</code></td><td>空</td><td>複数モデルの JSON 配列 (<code>id</code> / <code>name</code> / <code>context</code> / <code>output</code> / <code>tools</code> / <code>reasoning</code> / <code>vision</code>)。空なら下の単一モデル変数から生成</td></tr>
+      <tr><td><code>LLM_MODEL_ID</code> / <code>LLM_MODEL_NAME</code></td><td><code>coder</code> / 空</td><td>既定モデル ID と表示名 (単一モデル時の値。複数時は既定モデルを <code>local/&lt;ID&gt;</code> で選択)</td></tr>
+      <tr><td><code>LLM_MODEL_DISCOVERY</code></td><td><code>openai</code></td><td><code>openai</code>: <code>/models</code>、<code>litellm</code>: <code>/v1/model/info</code>、<code>off</code>: 無効。プロキシ公開モデルを OpenCode の <code>/models</code> に追加</td></tr>
       <tr><td><code>LLM_API_KEY</code></td><td>空</td><td>設定時のみ <code>settings.apiKey = "{env:LLM_API_KEY}"</code></td></tr>
-      <tr><td><code>LLM_CONTEXT</code> / <code>LLM_OUTPUT</code></td><td><code>32768</code> / <code>8192</code></td><td>コンテキストと出力の上限</td></tr>
-      <tr><td><code>LLM_TOOLS</code> / <code>LLM_REASONING</code> / <code>LLM_VISION</code></td><td><code>true</code> / <code>false</code> / <code>false</code></td><td>capabilities (画像入力は vision で <code>["text","image"]</code>)</td></tr>
+      <tr><td><code>LLM_CONTEXT</code> / <code>LLM_OUTPUT</code></td><td><code>32768</code> / <code>8192</code></td><td>既定モデル (単一モデル時) のコンテキストと出力の上限</td></tr>
+      <tr><td><code>LLM_TOOLS</code> / <code>LLM_REASONING</code> / <code>LLM_VISION</code></td><td><code>true</code> / <code>false</code> / <code>false</code></td><td>既定モデル (単一モデル時) の capabilities (画像入力は vision で <code>["text","image"]</code>)</td></tr>
       <tr><td><code>LLM_LOCAL_ONLY</code></td><td><code>true</code></td><td><code>enabled_providers: ["local"]</code> で OpenCode 組み込みの外部プロバイダを隠す</td></tr>
       <tr><td><code>LLM_PROVIDER_NAME</code></td><td><code>Local LLM</code></td><td>プロバイダ表示名</td></tr>
       <tr><td>template.json の <code>env</code></td><td>—</td><td>テンプレート固有の変数 (同名なら LLM_* が優先)</td></tr>

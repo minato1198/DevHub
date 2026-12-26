@@ -13,11 +13,14 @@
   <button type="button" class="help-close" id="help-close" aria-label="閉じる">×</button>
   <div>
     <h2>モデル</h2>
+    {% set default_model = (llm_models | selectattr('id', 'equalto', llm_default_model) | list | first) %}
     <dl class="meta">
-      <dt>モデルID</dt><dd><code>{{ settings.llm_model_id }}</code></dd>
-      <dt>表示名</dt><dd>{{ settings.llm_model_name or settings.llm_model_id }}</dd>
+      <dt>デフォルトモデル</dt><dd><code>{{ llm_default_model }}</code></dd>
+      <dt>表示名</dt><dd>{{ (default_model.name if default_model else '') or llm_default_model }}</dd>
+      <dt>登録モデル</dt><dd>{{ llm_models | length }} 件（OpenCode の <code>/models</code> で選択）</dd>
+      <dt>モデル自動検出</dt><dd>{{ {'off': '無効', 'openai': 'OpenAI互換 /models', 'litellm': 'LiteLLM /v1/model/info'}.get(settings.llm_model_discovery, 'OpenAI互換 /models') }}</dd>
       <dt>接続先</dt><dd>{{ settings.llm_base_url or '未設定' }}</dd>
-      <dt>コンテキスト</dt><dd>{{ settings.llm_context }} tokens</dd>
+      <dt>コンテキスト</dt><dd>{{ default_model.context if default_model else settings.llm_context }} tokens</dd>
     </dl>
   </div>
   <div>

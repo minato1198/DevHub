@@ -77,6 +77,11 @@ class Config:
         self.LLM_REASONING = os.environ.get("LLM_REASONING", "false")
         self.LLM_VISION = os.environ.get("LLM_VISION", "false")
         self.LLM_LOCAL_ONLY = os.environ.get("LLM_LOCAL_ONLY", "true")
+        self.LLM_MODELS = os.environ.get("LLM_MODELS", "").strip()
+        discovery = os.environ.get("LLM_MODEL_DISCOVERY", "openai").strip().lower()
+        self.LLM_MODEL_DISCOVERY = (
+            discovery if discovery in {"off", "openai", "litellm"} else "openai"
+        )
 
     def session_secret(self) -> str:
         env = os.environ.get("SESSION_SECRET", "").strip()

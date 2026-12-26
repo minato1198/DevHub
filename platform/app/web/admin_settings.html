@@ -37,16 +37,10 @@
   </section>
 
   <section class="card">
-    <h2>ローカルLLM（OpenAI互換）</h2>
+    <h2>ローカルLLM / プロキシ（OpenAI互換）</h2>
     <div class="form-grid">
       <label class="span-2">Base URL
-        <input type="text" name="llm_base_url" value="{{ settings.llm_base_url }}" placeholder="http://192.0.2.10:8000/v1">
-      </label>
-      <label>モデルID
-        <input type="text" name="llm_model_id" value="{{ settings.llm_model_id }}" placeholder="qwen2.5-coder-32b">
-      </label>
-      <label>表示名
-        <input type="text" name="llm_model_name" value="{{ settings.llm_model_name }}" placeholder="Qwen2.5 Coder 32B">
+        <input type="text" name="llm_base_url" value="{{ settings.llm_base_url }}" placeholder="http://192.0.2.10:4000/v1">
       </label>
       <label>APIキー
         <input type="password" name="llm_api_key" value="{{ settings.llm_api_key }}" autocomplete="new-password">
@@ -54,28 +48,18 @@
       <label>プロバイダ名
         <input type="text" name="llm_provider_name" value="{{ settings.llm_provider_name }}">
       </label>
-      <label>コンテキスト長
-        <input type="number" name="llm_context" min="1024" max="1048576" value="{{ settings.llm_context }}">
-      </label>
-      <label>最大出力
-        <input type="number" name="llm_output" min="256" max="262144" value="{{ settings.llm_output }}">
-      </label>
-      <label>ツール呼び出し
-        <select name="llm_tools">
-          <option value="true" {{ 'selected' if settings.llm_tools == 'true' else '' }}>有効</option>
-          <option value="false" {{ 'selected' if settings.llm_tools != 'true' else '' }}>無効</option>
+      <label>プロキシのモデル自動検出
+        <select name="llm_model_discovery">
+          <option value="off" {{ 'selected' if settings.llm_model_discovery == 'off' else '' }}>無効（明示モデルのみ）</option>
+          <option value="openai" {{ 'selected' if settings.llm_model_discovery == 'openai' else '' }}>OpenAI互換 /models</option>
+          <option value="litellm" {{ 'selected' if settings.llm_model_discovery == 'litellm' else '' }}>LiteLLM /v1/model/info</option>
         </select>
       </label>
-      <label>推論（reasoning）
-        <select name="llm_reasoning">
-          <option value="true" {{ 'selected' if settings.llm_reasoning == 'true' else '' }}>有効</option>
-          <option value="false" {{ 'selected' if settings.llm_reasoning != 'true' else '' }}>無効</option>
-        </select>
-      </label>
-      <label>画像入力
-        <select name="llm_vision">
-          <option value="true" {{ 'selected' if settings.llm_vision == 'true' else '' }}>有効</option>
-          <option value="false" {{ 'selected' if settings.llm_vision != 'true' else '' }}>無効</option>
+      <label>デフォルトモデル
+        <select name="llm_default_model" id="llm-default-model">
+          {% for model in llm_models %}
+          <option value="{{ model.id }}" {{ 'selected' if model.id == llm_default_model else '' }}>{{ model.name or model.id }} ({{ model.id }})</option>
+          {% endfor %}
         </select>
       </label>
       <label>ローカルLLMのみ許可
@@ -85,7 +69,57 @@
         </select>
       </label>
     </div>
-    <p class="hint">推論と画像入力はモデルの能力に合わせて設定してください（<code>opencode.json</code> の <code>capabilities</code> に反映されます）。「ローカルLLMのみ許可」を有効にすると、OpenCode 組み込みの外部プロバイダを無効化し <code>local</code> だけを表示します。APIキーは各コンテナの環境変数 <code>LLM_API_KEY</code> として渡され、<code>opencode.json</code> から参照されます。</p>
+    <h3>モデル</h3>
+    <input type="hidden" name="llm_models_present" value="1">
+    <div class="table-wrap">
+      <table id="llm-model-table">
+        <thead>
+          <tr>
+            <th>モデルID（上流に送るID）</th>
+            <th>表示名</th>
+            <th>コンテキスト長</th>
+            <th>最大出力</th>
+            <th>ツール</th>
+            <th>推論</th>
+            <th>画像</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for model in llm_models %}
+          <tr>
+            <td><input type="text" name="llm_model_row_id" value="{{ model.id }}" class="small-input" maxlength="256" required></td>
+            <td><input type="text" name="llm_model_row_name" value="{{ model.name }}" class="small-input" maxlength="200" placeholder="省略時はID"></td>
+            <td><input type="number" name="llm_model_row_context" value="{{ model.context }}" min="1024" max="1048576" class="small-input"></td>
+            <td><input type="number" name="llm_model_row_output" value="{{ model.output }}" min="256" max="262144" class="small-input"></td>
+            <td>
+              <select name="llm_model_row_tools" class="small-input">
+                <option value="true" {{ 'selected' if model.tools else '' }}>有効</option>
+                <option value="false" {{ 'selected' if not model.tools else '' }}>無効</option>
+              </select>
+            </td>
+            <td>
+              <select name="llm_model_row_reasoning" class="small-input">
+                <option value="true" {{ 'selected' if model.reasoning else '' }}>有効</option>
+                <option value="false" {{ 'selected' if not model.reasoning else '' }}>無効</option>
+              </select>
+            </td>
+            <td>
+              <select name="llm_model_row_vision" class="small-input">
+                <option value="true" {{ 'selected' if model.vision else '' }}>有効</option>
+                <option value="false" {{ 'selected' if not model.vision else '' }}>無効</option>
+              </select>
+            </td>
+            <td><button type="button" class="ghost small-btn danger" onclick="removeModelRow(this)" aria-label="削除">×</button></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="actions">
+      <button type="button" class="ghost small-btn" onclick="addModelRow()">モデルを追加</button>
+    </div>
+    <p class="hint">ここに登録したモデルは OpenCode の <code>local/&lt;モデルID&gt;</code> として <code>/models</code> から選べます。能力（ツール・推論・画像）と上限は <code>opencode.json</code> の <code>capabilities</code> / <code>limit</code> に反映されます。「プロキシのモデル自動検出」が有効な場合、Base URL が公開するモデルも OpenCode の <code>/models</code> に追加表示されます（LiteLLM は <code>/v1/model/info</code> から能力・上限を取得、OpenAI互換は <code>/models</code> を参照するため Base URL に <code>/v1</code> を含めてください）。上で明示したモデルの設定が検出結果より優先されます。「ローカルLLMのみ許可」を有効にすると、OpenCode 組み込みの外部プロバイダを無効化し <code>local</code> だけを表示します。APIキーは各コンテナの環境変数 <code>LLM_API_KEY</code> として渡され、<code>opencode.json</code> から参照されます。</p>
   </section>
 
   <section class="card">
@@ -154,4 +188,51 @@
 <form id="webhook-test-form" method="post" action="/admin/settings/webhook-test">
   <input type="hidden" name="csrf" value="{{ csrf }}">
 </form>
+<script>
+function syncModelDefault() {
+  const select = document.getElementById('llm-default-model');
+  const previous = select.value;
+  const seen = new Set();
+  const rows = document.querySelectorAll('#llm-model-table tbody tr');
+  select.innerHTML = '';
+  rows.forEach((tr) => {
+    const idInput = tr.querySelector('input[name="llm_model_row_id"]');
+    const nameInput = tr.querySelector('input[name="llm_model_row_name"]');
+    const id = idInput ? idInput.value.trim() : '';
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const option = document.createElement('option');
+    option.value = id;
+    const name = nameInput ? nameInput.value.trim() : '';
+    option.textContent = name ? name + ' (' + id + ')' : id;
+    select.appendChild(option);
+  });
+  if (seen.has(previous)) select.value = previous;
+}
+function addModelRow() {
+  const tbody = document.querySelector('#llm-model-table tbody');
+  const tr = document.createElement('tr');
+  tr.innerHTML =
+    '<td><input type="text" name="llm_model_row_id" class="small-input" maxlength="256" required></td>' +
+    '<td><input type="text" name="llm_model_row_name" class="small-input" maxlength="200" placeholder="省略時はID"></td>' +
+    '<td><input type="number" name="llm_model_row_context" value="32768" min="1024" max="1048576" class="small-input"></td>' +
+    '<td><input type="number" name="llm_model_row_output" value="8192" min="256" max="262144" class="small-input"></td>' +
+    '<td><select name="llm_model_row_tools" class="small-input"><option value="true" selected>有効</option><option value="false">無効</option></select></td>' +
+    '<td><select name="llm_model_row_reasoning" class="small-input"><option value="true">有効</option><option value="false" selected>無効</option></select></td>' +
+    '<td><select name="llm_model_row_vision" class="small-input"><option value="true">有効</option><option value="false" selected>無効</option></select></td>' +
+    '<td><button type="button" class="ghost small-btn danger" onclick="removeModelRow(this)" aria-label="削除">×</button></td>';
+  tbody.appendChild(tr);
+  syncModelDefault();
+}
+function removeModelRow(button) {
+  const tbody = button.closest('tbody');
+  if (tbody.querySelectorAll('tr').length <= 1) return;
+  button.closest('tr').remove();
+  syncModelDefault();
+}
+const modelTable = document.getElementById('llm-model-table');
+if (modelTable) {
+  modelTable.addEventListener('input', syncModelDefault);
+}
+</script>
 {% endblock %}
