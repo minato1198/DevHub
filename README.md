@@ -272,6 +272,7 @@ LLM_CONTEXT=131072
 LLM_OUTPUT=32000
 LLM_TOOLS=true
 LLM_REASONING=true                          # reasoning_content を返すモデル
+LLM_REASONING_EFFORTS=low,medium,high       # 推論レベルの候補（空時は low,medium,high）
 LLM_VISION=true                             # 画像入力を許可
 LLM_MODEL_DISCOVERY=openai                  # off / openai (/models) / litellm (/v1/model/info)
 LLM_LOCAL_ONLY=true                         # OpenCode 組み込みの外部プロバイダを隠す
@@ -280,9 +281,15 @@ LLM_LOCAL_ONLY=true                         # OpenCode 組み込みの外部プ�
 ### 複数モデルとプロキシのモデル自動検出
 
 管理画面の「ローカルLLM / プロキシ（OpenAI互換）」では、モデルを複数行（モデルID・表示名・
-コンテキスト長・最大出力・ツール/推論/画像の能力）登録し、デフォルトモデルを選択できます。
+コンテキスト長・最大出力・ツール/推論/画像の能力・推論レベル）登録し、デフォルトモデルを選択できます。
 OpenCode の `/models` から `local/<モデルID>` を選べます。`.env` や API から一括指定する場合は
-`LLM_MODELS` に JSON 配列を渡します（モデルごとの `tools` / `reasoning` / `vision` を含む）。
+`LLM_MODELS` に JSON 配列を渡します（モデルごとの `tools` / `reasoning` / `reasoning_efforts` / `vision` を含む）。
+
+推論を有効にしたモデルでは、`reasoning_efforts`（カンマ区切り・各32文字以内・最大8件）が
+`opencode.json` の `capabilities.reasoning.effort` に反映されます。OpenCode はこれを variants
+（例: `low` / `medium` / `high`）としてモデル選択に表示し、チャットごとに推論レベルを切り替えられます。
+CLI では `opencode run --model local/<モデルID>#high ...` のように指定します。空欄時は
+`low,medium,high` を使います。
 
 `LLM_MODEL_DISCOVERY` を有効にすると、`opencode.json` の `providers.local` に OpenCode の
 gateway model discovery (`discovery.format`) が入り、プロキシが公開するモデルも OpenCode の
@@ -297,15 +304,20 @@ gateway model discovery (`discovery.format`) が入り、プロキシが公開�
 `LLM_MODEL_DISCOVERY` で変更可）です。複数モデル対応は `base/configure.py` の更新を含むため、
 既存環境では `scripts/build-images.sh` でイメージを再ビルドしてからワークスペースを再起動してください。
 
-`LLM_REASONING` と `LLM_VISION` はモデルの能力に合わせて設定します。有効にすると
-生成される `opencode.json` の `capabilities` が次のようになります。
+`LLM_REASONING` と `LLM_VISION` はモデルの能力に合わせて設定します。推論を無効にしたモデルには
+`capabilities.reasoning = {"supported": false}` を明示します（省略すると OpenCode が推論対応と
+みなして既定のレベルを表示するため）。有効にすると生成される `opencode.json` の
+`capabilities` が次のようになります。
 
 ```json
 "capabilities": {
   "tools": true,
   "input": ["text", "image"],
   "output": ["text"],
-  "reasoning": { "supported": true }
+  "reasoning": {
+    "supported": true,
+    "effort": ["low", "medium", "high"]
+  }
 }
 ```
 

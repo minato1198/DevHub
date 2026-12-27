@@ -148,6 +148,11 @@ class DockerManager:
                 "LLM_PROVIDER_NAME": settings.get("llm_provider_name", "Local LLM"),
                 "LLM_TOOLS": "true" if default_model["tools"] else "false",
                 "LLM_REASONING": "true" if default_model["reasoning"] else "false",
+                "LLM_REASONING_EFFORTS": (
+                    ",".join(default_model["reasoning_efforts"])
+                    if default_model["reasoning"]
+                    else ""
+                ),
                 "LLM_VISION": "true" if default_model["vision"] else "false",
                 "LLM_LOCAL_ONLY": settings.get("llm_local_only", "true"),
             }

@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -263,6 +264,32 @@ def _int(value, default: int, low: int, high: int) -> int:
     return number if low <= number <= high else default
 
 
+MAX_REASONING_EFFORTS = 8
+DEFAULT_REASONING_EFFORTS = ("low", "medium", "high")
+REASONING_EFFORT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def normalize_reasoning_efforts(raw) -> list[str]:
+    """Normalize effort levels from a list or comma-separated env value."""
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        items = [str(item) for item in raw if item is not None]
+    else:
+        return []
+    efforts: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        effort = item.strip().lower()
+        if not effort or effort in seen or not REASONING_EFFORT_RE.fullmatch(effort):
+            continue
+        seen.add(effort)
+        efforts.append(effort)
+        if len(efforts) >= MAX_REASONING_EFFORTS:
+            break
+    return efforts
+
+
 def parse_models(raw: str) -> list[dict]:
     """Parse LLM_MODELS JSON into validated per-model config entries."""
     if not raw.strip():
@@ -287,6 +314,10 @@ def parse_models(raw: str) -> list[dict]:
         ):
             continue
         seen.add(model_id)
+        reasoning = _bool(item.get("reasoning"), False)
+        efforts = normalize_reasoning_efforts(item.get("reasoning_efforts"))
+        if reasoning and not efforts:
+            efforts = list(DEFAULT_REASONING_EFFORTS)
         models.append(
             {
                 "id": model_id,
@@ -294,7 +325,8 @@ def parse_models(raw: str) -> list[dict]:
                 "context": _int(item.get("context"), 32768, 1024, 1048576),
                 "output": _int(item.get("output"), 8192, 256, 262144),
                 "tools": _bool(item.get("tools"), True),
-                "reasoning": _bool(item.get("reasoning"), False),
+                "reasoning": reasoning,
+                "reasoning_efforts": efforts,
                 "vision": _bool(item.get("vision"), False),
             }
         )
@@ -319,6 +351,10 @@ def main() -> None:
     models = parse_models(os.environ.get("LLM_MODELS", ""))
     if not models:
         # Backward compatibility with single-model environments / old portal.
+        reasoning = _bool(env("LLM_REASONING", "false"), False)
+        efforts = normalize_reasoning_efforts(env("LLM_REASONING_EFFORTS", ""))
+        if reasoning and not efforts:
+            efforts = list(DEFAULT_REASONING_EFFORTS)
         models = [
             {
                 "id": model_id,
@@ -326,7 +362,8 @@ def main() -> None:
                 "context": _int(env("LLM_CONTEXT", "32768"), 32768, 1024, 1048576),
                 "output": _int(env("LLM_OUTPUT", "8192"), 8192, 256, 262144),
                 "tools": _bool(env("LLM_TOOLS", "true"), True),
-                "reasoning": _bool(env("LLM_REASONING", "false"), False),
+                "reasoning": reasoning,
+                "reasoning_efforts": efforts,
                 "vision": _bool(env("LLM_VISION", "false"), False),
             }
         ]
@@ -343,7 +380,14 @@ def main() -> None:
                 "output": ["text"],
             }
             if model["reasoning"]:
-                capabilities["reasoning"] = {"supported": True}
+                reasoning_cap: dict = {"supported": True}
+                if model["reasoning_efforts"]:
+                    reasoning_cap["effort"] = model["reasoning_efforts"]
+                capabilities["reasoning"] = reasoning_cap
+            else:
+                # Explicit false: OpenCode otherwise assumes an omitted
+                # reasoning capability supports low/medium/high.
+                capabilities["reasoning"] = {"supported": False}
             provider_models[model["id"]] = {
                 "name": model["name"],
                 "modelID": model["id"],

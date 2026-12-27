@@ -2479,6 +2479,7 @@ async def admin_save_settings(request: Request):
     llm_provider_name = text("llm_provider_name", "Local LLM")
     llm_tools = text("llm_tools", "true")
     llm_reasoning = text("llm_reasoning", "false")
+    llm_reasoning_efforts = text("llm_reasoning_efforts")
     llm_vision = text("llm_vision", "false")
     llm_local_only = text("llm_local_only", "true")
     notify_webhook_url = text("notify_webhook_url")
@@ -2536,6 +2537,7 @@ async def admin_save_settings(request: Request):
             [str(v) for v in form.getlist("llm_model_row_tools")],
             [str(v) for v in form.getlist("llm_model_row_reasoning")],
             [str(v) for v in form.getlist("llm_model_row_vision")],
+            [str(v) for v in form.getlist("llm_model_row_reasoning_efforts")],
         )
         if model_error:
             return render(
@@ -2565,6 +2567,8 @@ async def admin_save_settings(request: Request):
                 "llm_vision": llm_vision,
             }
         )
+        if "llm_reasoning_efforts" in form:
+            candidate["llm_reasoning_efforts"] = llm_reasoning_efforts
         model = llm_config.normalize_model(llm_config.legacy_model(candidate))
         if model is None:
             models, default_model_id = existing_models, existing_default
@@ -2648,6 +2652,7 @@ async def admin_save_settings(request: Request):
         "llm_provider_name": llm_provider_name.strip() or "Local LLM",
         "llm_tools": "true" if default_model["tools"] else "false",
         "llm_reasoning": "true" if default_model["reasoning"] else "false",
+        "llm_reasoning_efforts": ",".join(default_model["reasoning_efforts"]),
         "llm_vision": "true" if default_model["vision"] else "false",
         "llm_local_only": "true" if llm_local_only in {"true", "on", "1"} else "false",
         "notify_webhook_url": url_value,

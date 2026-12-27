@@ -75,6 +75,7 @@ class Config:
         self.LLM_PROVIDER_NAME = os.environ.get("LLM_PROVIDER_NAME", "Local LLM")
         self.LLM_TOOLS = os.environ.get("LLM_TOOLS", "true")
         self.LLM_REASONING = os.environ.get("LLM_REASONING", "false")
+        self.LLM_REASONING_EFFORTS = os.environ.get("LLM_REASONING_EFFORTS", "")
         self.LLM_VISION = os.environ.get("LLM_VISION", "false")
         self.LLM_LOCAL_ONLY = os.environ.get("LLM_LOCAL_ONLY", "true")
         self.LLM_MODELS = os.environ.get("LLM_MODELS", "").strip()

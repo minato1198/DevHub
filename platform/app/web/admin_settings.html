@@ -81,6 +81,7 @@
             <th>最大出力</th>
             <th>ツール</th>
             <th>推論</th>
+            <th>推論レベル</th>
             <th>画像</th>
             <th></th>
           </tr>
@@ -104,6 +105,7 @@
                 <option value="false" {{ 'selected' if not model.reasoning else '' }}>無効</option>
               </select>
             </td>
+            <td><input type="text" name="llm_model_row_reasoning_efforts" value="{{ model.reasoning_efforts | join(', ') }}" class="small-input" maxlength="512" placeholder="low, medium, high"></td>
             <td>
               <select name="llm_model_row_vision" class="small-input">
                 <option value="true" {{ 'selected' if model.vision else '' }}>有効</option>
@@ -119,7 +121,7 @@
     <div class="actions">
       <button type="button" class="ghost small-btn" onclick="addModelRow()">モデルを追加</button>
     </div>
-    <p class="hint">ここに登録したモデルは OpenCode の <code>local/&lt;モデルID&gt;</code> として <code>/models</code> から選べます。能力（ツール・推論・画像）と上限は <code>opencode.json</code> の <code>capabilities</code> / <code>limit</code> に反映されます。「プロキシのモデル自動検出」が有効な場合、Base URL が公開するモデルも OpenCode の <code>/models</code> に追加表示されます（LiteLLM は <code>/v1/model/info</code> から能力・上限を取得、OpenAI互換は <code>/models</code> を参照するため Base URL に <code>/v1</code> を含めてください）。上で明示したモデルの設定が検出結果より優先されます。「ローカルLLMのみ許可」を有効にすると、OpenCode 組み込みの外部プロバイダを無効化し <code>local</code> だけを表示します。APIキーは各コンテナの環境変数 <code>LLM_API_KEY</code> として渡され、<code>opencode.json</code> から参照されます。</p>
+    <p class="hint">ここに登録したモデルは OpenCode の <code>local/&lt;モデルID&gt;</code> として <code>/models</code> から選べます。能力（ツール・推論・画像）と上限は <code>opencode.json</code> の <code>capabilities</code> / <code>limit</code> に反映されます。「推論」を有効にすると、「推論レベル」に並べた候補（カンマ区切り、各32文字以内・最大8件・空欄時は <code>low, medium, high</code>）が OpenCode の variants として生成され、モデル選択時に推論レベルを切り替えられます（CLI では <code>--model local/&lt;モデルID&gt;#high</code> など）。「プロキシのモデル自動検出」が有効な場合、Base URL が公開するモデルも OpenCode の <code>/models</code> に追加表示されます（LiteLLM は <code>/v1/model/info</code> から能力・上限を取得、OpenAI互換は <code>/models</code> を参照するため Base URL に <code>/v1</code> を含めてください）。上で明示したモデルの設定が検出結果より優先されます。「ローカルLLMのみ許可」を有効にすると、OpenCode 組み込みの外部プロバイダを無効化し <code>local</code> だけを表示します。APIキーは各コンテナの環境変数 <code>LLM_API_KEY</code> として渡され、<code>opencode.json</code> から参照されます。</p>
   </section>
 
   <section class="card">
@@ -219,6 +221,7 @@ function addModelRow() {
     '<td><input type="number" name="llm_model_row_output" value="8192" min="256" max="262144" class="small-input"></td>' +
     '<td><select name="llm_model_row_tools" class="small-input"><option value="true" selected>有効</option><option value="false">無効</option></select></td>' +
     '<td><select name="llm_model_row_reasoning" class="small-input"><option value="true">有効</option><option value="false" selected>無効</option></select></td>' +
+    '<td><input type="text" name="llm_model_row_reasoning_efforts" value="low, medium, high" class="small-input" maxlength="512" placeholder="low, medium, high"></td>' +
     '<td><select name="llm_model_row_vision" class="small-input"><option value="true">有効</option><option value="false" selected>無効</option></select></td>' +
     '<td><button type="button" class="ghost small-btn danger" onclick="removeModelRow(this)" aria-label="削除">×</button></td>';
   tbody.appendChild(tr);

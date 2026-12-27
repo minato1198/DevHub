@@ -214,6 +214,7 @@ DEFAULT_SETTINGS = {
     "llm_provider_name": cfg.LLM_PROVIDER_NAME,
     "llm_tools": cfg.LLM_TOOLS,
     "llm_reasoning": cfg.LLM_REASONING,
+    "llm_reasoning_efforts": cfg.LLM_REASONING_EFFORTS,
     "llm_vision": cfg.LLM_VISION,
     "llm_local_only": cfg.LLM_LOCAL_ONLY,
     "llm_models": cfg.LLM_MODELS,

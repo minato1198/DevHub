@@ -21,6 +21,7 @@ def _model_row(
     output: int = 8192,
     tools: str = "true",
     reasoning: str = "false",
+    reasoning_efforts: str = "",
     vision: str = "false",
 ) -> dict[str, str]:
     return {
@@ -30,6 +31,7 @@ def _model_row(
         "llm_model_row_output": str(output),
         "llm_model_row_tools": tools,
         "llm_model_row_reasoning": reasoning,
+        "llm_model_row_reasoning_efforts": reasoning_efforts,
         "llm_model_row_vision": vision,
     }
 
@@ -64,6 +66,7 @@ def test_admin_saves_multiple_models_default_discovery_and_env(cfg, client):
                 context=131072,
                 output=32000,
                 reasoning="true",
+                reasoning_efforts="low, high, max",
             ),
             _model_row(
                 "gpt-mini",
@@ -87,6 +90,8 @@ def test_admin_saves_multiple_models_default_discovery_and_env(cfg, client):
     models, default_id = llm_config.resolve_models(settings)
     assert default_id == "qwen-coder"
     assert [model["id"] for model in models] == ["qwen-coder", "gpt-mini"]
+    assert models[0]["reasoning_efforts"] == ["low", "high", "max"]
+    assert models[1]["reasoning_efforts"] == []
     assert default_id in {model["id"] for model in models}
     assert settings["llm_model_id"] == "qwen-coder"
     assert settings["llm_model_name"] == "Qwen Coder"
@@ -94,6 +99,7 @@ def test_admin_saves_multiple_models_default_discovery_and_env(cfg, client):
     assert settings["llm_output"] == "32000"
     assert settings["llm_tools"] == "true"
     assert settings["llm_reasoning"] == "true"
+    assert settings["llm_reasoning_efforts"] == "low,high,max"
     assert settings["llm_vision"] == "false"
     assert settings["llm_model_discovery"] == "litellm"
     assert settings["llm_base_url"] == "http://192.0.2.10:4000/v1"
@@ -102,6 +108,7 @@ def test_admin_saves_multiple_models_default_discovery_and_env(cfg, client):
     edit = client.get("/admin/settings")
     assert "qwen-coder" in edit.text
     assert "gpt-mini" in edit.text
+    assert 'value="low, high, max"' in edit.text
     assert '<option value="qwen-coder" selected>' in edit.text
 
     # Dashboard summary reflects multi-model settings.
@@ -132,6 +139,7 @@ def test_admin_saves_multiple_models_default_discovery_and_env(cfg, client):
         "output": 4096,
         "tools": False,
         "reasoning": False,
+        "reasoning_efforts": [],
         "vision": True,
     }
     assert env["LLM_MODEL_ID"] == "qwen-coder"
@@ -141,9 +149,29 @@ def test_admin_saves_multiple_models_default_discovery_and_env(cfg, client):
     assert env["LLM_OUTPUT"] == "32000"
     assert env["LLM_TOOLS"] == "true"
     assert env["LLM_REASONING"] == "true"
+    assert env["LLM_REASONING_EFFORTS"] == "low,high,max"
     assert env["LLM_VISION"] == "false"
     assert env["LLM_API_KEY"] == "sk-litellm-test"
     assert env["TEMPLATE_ONLY"] == "1"
+
+
+def test_admin_defaults_reasoning_efforts_when_blank(cfg, client):
+    login_ok(client)
+    token = current_csrf(client, "/admin/settings")
+    response = _post_settings(
+        client,
+        token,
+        [_model_row("reasoner", "Reasoner", reasoning="true")],
+        llm_base_url="http://192.0.2.10:4000/v1",
+        llm_model_discovery="off",
+    )
+    assert response.status_code == 303
+    settings = db.get_settings()
+    models, _ = llm_config.resolve_models(settings)
+    assert models[0]["reasoning_efforts"] == ["low", "medium", "high"]
+    assert settings["llm_reasoning_efforts"] == "low,medium,high"
+    page = client.get("/admin/settings")
+    assert 'value="low, medium, high"' in page.text
 
 
 def test_admin_rejects_invalid_model_rows_and_partial_post_preserves(cfg, client):
@@ -175,6 +203,20 @@ def test_admin_rejects_invalid_model_rows_and_partial_post_preserves(cfg, client
         (
             [_model_row("too-large", output=9999999)],
             "範囲",
+        ),
+        (
+            [_model_row("bad-effort", reasoning="true", reasoning_efforts="low, high;rm")],
+            "推論レベル",
+        ),
+        (
+            [
+                _model_row(
+                    "too-many-efforts",
+                    reasoning="true",
+                    reasoning_efforts=",".join(f"level{i}" for i in range(9)),
+                )
+            ],
+            "最大 8 件",
         ),
         (
             [_model_row("", "")],
@@ -242,6 +284,7 @@ def test_configure_generates_multiple_models_and_discovery(tmp_path, monkeypatch
                     "output": 32000,
                     "tools": False,
                     "reasoning": True,
+                    "reasoning_efforts": ["minimal", "high"],
                     "vision": False,
                 },
             ]
@@ -267,13 +310,14 @@ def test_configure_generates_multiple_models_and_discovery(tmp_path, monkeypatch
         "tools": True,
         "input": ["text", "image"],
         "output": ["text"],
+        "reasoning": {"supported": False},
     }
     assert provider["models"]["model-a"]["limit"] == {"context": 65536, "output": 4096}
     assert provider["models"]["vendor/model-b"]["capabilities"] == {
         "tools": False,
         "input": ["text"],
         "output": ["text"],
-        "reasoning": {"supported": True},
+        "reasoning": {"supported": True, "effort": ["minimal", "high"]},
     }
     assert provider["models"]["vendor/model-b"]["limit"] == {
         "context": 131072,
@@ -316,6 +360,29 @@ def test_configure_falls_back_to_single_legacy_model(tmp_path, monkeypatch):
         "tools": False,
         "input": ["text", "image"],
         "output": ["text"],
-        "reasoning": {"supported": True},
+        "reasoning": {
+            "supported": True,
+            "effort": ["low", "medium", "high"],
+        },
     }
     assert model["limit"] == {"context": 16384, "output": 2048}
+
+
+def test_configure_uses_legacy_reasoning_efforts_env(tmp_path, monkeypatch):
+    module = _load_configure()
+    monkeypatch.setattr(module, "ensure_git", lambda project_dir: None)
+    monkeypatch.setattr(module, "write_agents_md", lambda workspace: None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LLM_BASE_URL", "http://192.0.2.20:8000/v1")
+    monkeypatch.setenv("LLM_MODEL_ID", "reasoner")
+    monkeypatch.setenv("LLM_REASONING", "true")
+    monkeypatch.setenv("LLM_REASONING_EFFORTS", "low, HIGH, low, bad value")
+    monkeypatch.setenv("LLM_MODEL_DISCOVERY", "off")
+    monkeypatch.delenv("LLM_MODELS", raising=False)
+
+    module.main()
+    config = json.loads(
+        (tmp_path / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8")
+    )
+    reasoning = config["providers"]["local"]["models"]["reasoner"]["capabilities"]["reasoning"]
+    assert reasoning == {"supported": True, "effort": ["low", "high"]}
